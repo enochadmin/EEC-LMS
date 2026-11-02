@@ -32,17 +32,24 @@ class QuizController extends Controller
     public function create()
     {
         $modules = TrainingModule::orderBy('title')->pluck('title', 'id');
+        $selectedModule = request()->integer('module_id');
+        $lessons = $selectedModule ? \App\Models\Lesson::where('training_module_id', $selectedModule)->orderBy('order')->get() : collect();
 
-        return view('quizzes.create', compact('modules'));
+        return view('quizzes.create', compact('modules', 'selectedModule', 'lessons'));
     }
 
     public function store(Request $request)
     {
         $data = $request->validate([
             'training_module_id' => ['required', 'exists:training_modules,id'],
+            'lesson_id' => ['nullable', 'exists:lessons,id'],
             'title' => ['required', 'string', 'max:255'],
             'passing_score' => ['required', 'integer', 'min:1', 'max:100'],
         ]);
+
+        if (!empty($data['lesson_id']) && !\App\Models\Lesson::where('id', $data['lesson_id'])->where('training_module_id', $data['training_module_id'])->exists()) {
+            return back()->withInput()->withErrors(['lesson_id' => 'Choose a lesson from the selected course.']);
+        }
 
         $quiz = Quiz::create($data);
 
@@ -99,7 +106,7 @@ class QuizController extends Controller
         
         // Only enrolled learners may sit a quiz. Instructors and admins are
         // excluded even when they can manage the module.
-        if (! $user->hasRole('learner')) {
+        if (! $user->hasRole('learner') || $user->hasRole('admin')) {
             return redirect()->route('modules.show', $quiz->module)
                 ->with('error', 'Only enrolled learners can take quizzes.');
         }
@@ -111,6 +118,24 @@ class QuizController extends Controller
         if (! $assignment) {
             return redirect()->route('modules.show', $quiz->module)
                 ->with('error', 'You are not enrolled in this module or your enrollment is pending approval.');
+        }
+
+        if ($quiz->module->course_type === 'sequential' && !$quiz->lesson_id) {
+            foreach ($quiz->module->lessons as $courseLesson) {
+                $approved = \App\Models\LessonCompletion::where('user_id', $user->id)->where('lesson_id', $courseLesson->id)->where('status', 'approved')->exists();
+                $passed = !$courseLesson->quizzes()->exists() || !$courseLesson->quizzes()->whereDoesntHave('attempts', fn ($q) => $q->where('user_id', $user->id)->where('status', 'passed'))->exists();
+                if (!$approved || !$passed) return redirect()->route('modules.show', $quiz->module)->with('error', 'Complete every lesson and its quiz before taking the final course quiz.');
+            }
+        }
+
+        if ($quiz->lesson_id && $quiz->module->course_type === 'sequential') {
+            $lesson = $quiz->lesson;
+            foreach ($quiz->module->lessons as $candidate) {
+                if ($candidate->id === $lesson->id) break;
+                $approved = \App\Models\LessonCompletion::where('user_id', $user->id)->where('lesson_id', $candidate->id)->where('status', 'approved')->exists();
+                $passed = !$candidate->quizzes()->exists() || !$candidate->quizzes()->whereDoesntHave('attempts', fn ($q) => $q->where('user_id', $user->id)->where('status', 'passed'))->exists();
+                if (!$approved || !$passed) return redirect()->route('modules.show', $quiz->module)->with('error', 'Complete and receive approval for the previous lesson first.');
+            }
         }
         
         // Check if user has already passed this quiz
@@ -178,9 +203,13 @@ class QuizController extends Controller
             ->where('user_id', $request->user()->id)
             ->exists();
 
-        if (! $request->user()->hasRole('learner') || ! $enrolled) {
+        if (! $request->user()->hasRole('learner') || $request->user()->hasRole('admin') || ! $enrolled) {
             return redirect()->route('modules.show', $quiz->module)
                 ->with('error', 'Only enrolled learners can submit quizzes.');
+        }
+
+        if ($quiz->module->course_type === 'sequential' && !$this->quizIsUnlocked($quiz, $request->user()->id)) {
+            return redirect()->route('modules.show', $quiz->module)->with('error', 'Complete the required lessons before taking this quiz.');
         }
 
         if ($quiz->questions->isEmpty()) {
@@ -284,12 +313,16 @@ class QuizController extends Controller
             // Notify instructor about quiz attempt
             $assignment = \App\Models\AssignedModule::where('training_module_id', $module->id)
                 ->where('user_id', $request->user()->id)
-                ->with('assigner')
                 ->first();
 
-            $notifiable = $assignment?->assigner ?? $module->creator;
+            $notifiable = $assignment
+                ? app(\App\Services\WorkflowNotificationService::class)->primaryCourseReviewer($assignment)
+                : $module->creator;
             if ($notifiable) {
-                $notifiable->notify(new \App\Notifications\QuizAttemptNotification($attempt));
+                app(\App\Services\WorkflowNotificationService::class)->send(
+                    $notifiable,
+                    new \App\Notifications\QuizAttemptNotification($attempt),
+                );
             }
         }
 
@@ -313,5 +346,26 @@ class QuizController extends Controller
             'quiz' => $quiz,
             'userAnswers' => $userAnswers,
         ]);
+    }
+
+    private function quizIsUnlocked(Quiz $quiz, int $userId): bool
+    {
+        $lessons = $quiz->module->lessons;
+        if (!$quiz->lesson_id) {
+            foreach ($lessons as $lesson) {
+                $approved = \App\Models\LessonCompletion::where('user_id', $userId)->where('lesson_id', $lesson->id)->where('status', 'approved')->exists();
+                $passed = !$lesson->quizzes()->exists() || !$lesson->quizzes()->whereDoesntHave('attempts', fn ($q) => $q->where('user_id', $userId)->where('status', 'passed'))->exists();
+                if (!$approved || !$passed) return false;
+            }
+            return true;
+        }
+
+        foreach ($lessons as $lesson) {
+            if ($lesson->id === $quiz->lesson_id) return true;
+            $approved = \App\Models\LessonCompletion::where('user_id', $userId)->where('lesson_id', $lesson->id)->where('status', 'approved')->exists();
+            $passed = !$lesson->quizzes()->exists() || !$lesson->quizzes()->whereDoesntHave('attempts', fn ($q) => $q->where('user_id', $userId)->where('status', 'passed'))->exists();
+            if (!$approved || !$passed) return false;
+        }
+        return false;
     }
 }

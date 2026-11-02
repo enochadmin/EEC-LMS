@@ -45,3 +45,211 @@
   }
 }
 
+
+/* Alpine: hide elements until the component is initialised */
+[x-cloak] {
+  display: none !important;
+}
+
+/* -------------------------------------------------------------------------
+   Learning timeline (learner history)
+   One continuous rail with a dot per completed course. The newest completion
+   is the first dot, so the top of the rail is where the learner stands today
+   and older courses continue below. Pure CSS animation, no JavaScript.
+   ------------------------------------------------------------------------- */
+.eec-timeline {
+    --eec-timeline-line: #f97316;
+    --eec-timeline-rail: 3.25rem;
+    --eec-timeline-step: 120ms;
+}
+
+.eec-timeline__now {
+    display: grid;
+    grid-template-columns: var(--eec-timeline-rail) minmax(0, 1fr);
+    column-gap: 1.25rem;
+    align-items: end;
+    /* Room for the connector that drops from "now" to the latest course dot. */
+    padding-bottom: 1.5rem;
+}
+
+.eec-timeline__now-rail {
+    position: relative;
+    height: 2.75rem;
+}
+
+/* Straight lead-in from the "you are here" dot to the first course dot. */
+.eec-timeline__now-rail::after {
+    content: "";
+    position: absolute;
+    left: 50%;
+    top: 100%;
+    width: 3px;
+    height: 1.5rem;
+    margin-left: -1.5px;
+    border-radius: 9999px;
+    background: var(--eec-timeline-line);
+    opacity: 0.55;
+}
+
+.eec-timeline__now-dot {
+    position: absolute;
+    left: 50%;
+    bottom: 0;
+    width: 0.75rem;
+    height: 0.75rem;
+    transform: translate(-50%, 50%);
+    border-radius: 9999px;
+    background: var(--eec-timeline-line);
+    box-shadow: 0 0 0 0.3rem rgb(249 115 22 / 0.18);
+    animation: eec-timeline-pulse 1.8s ease-in-out infinite;
+}
+
+.eec-timeline__list {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.eec-timeline__item {
+    display: grid;
+    grid-template-columns: var(--eec-timeline-rail) minmax(0, 1fr);
+    column-gap: 1.25rem;
+}
+
+.eec-timeline__rail {
+    position: relative;
+}
+
+.eec-timeline__wave {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    overflow: visible;
+    pointer-events: none;
+}
+
+.eec-timeline__wave path {
+    fill: none;
+    stroke: var(--eec-timeline-line);
+    stroke-width: 3;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    /* pathLength="100" on the element: the dash math is independent of how
+       tall the card ends up being. */
+    stroke-dasharray: 100;
+    stroke-dashoffset: 100;
+    animation: eec-timeline-draw 0.9s cubic-bezier(0.33, 0, 0.2, 1) both;
+    animation-delay: calc(var(--eec-i, 0) * var(--eec-timeline-step));
+}
+
+/* The line runs out with the last course instead of stopping dead. */
+.eec-timeline__item:last-child .eec-timeline__wave {
+    -webkit-mask-image: linear-gradient(to bottom, #000 45%, transparent 100%);
+    mask-image: linear-gradient(to bottom, #000 45%, transparent 100%);
+}
+
+.eec-timeline__dot {
+    position: absolute;
+    top: 0;
+    left: 50%;
+    width: 1rem;
+    height: 1rem;
+    margin: -0.5rem 0 0 -0.5rem;
+    border-radius: 9999px;
+    background: #fff;
+    border: 3px solid var(--eec-timeline-line);
+    box-shadow: 0 0 0 4px #fff;
+    animation: eec-timeline-pop 0.4s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+    animation-delay: calc(var(--eec-i, 0) * var(--eec-timeline-step) + 180ms);
+}
+
+/* The latest completion is the learner's current position. */
+.eec-timeline__dot--latest {
+    width: 1.35rem;
+    height: 1.35rem;
+    margin: -0.675rem 0 0 -0.675rem;
+    background: var(--eec-timeline-line);
+    box-shadow: 0 0 0 4px #fff, 0 0 0 9px rgb(249 115 22 / 0.16);
+}
+
+.eec-timeline__card {
+    padding-bottom: 1.5rem;
+    animation: eec-timeline-rise 0.5s ease-out both;
+    animation-delay: calc(var(--eec-i, 0) * var(--eec-timeline-step) + 240ms);
+}
+
+@keyframes eec-timeline-draw {
+    from {
+        stroke-dashoffset: 100;
+    }
+
+    to {
+        stroke-dashoffset: 0;
+    }
+}
+
+@keyframes eec-timeline-pop {
+    from {
+        transform: scale(0);
+    }
+
+    to {
+        transform: scale(1);
+    }
+}
+
+@keyframes eec-timeline-rise {
+    from {
+        opacity: 0;
+        transform: translateY(8px);
+    }
+
+    to {
+        opacity: 1;
+        transform: translateY(0);
+    }
+}
+
+@keyframes eec-timeline-pulse {
+    0%,
+    100% {
+        box-shadow: 0 0 0 0.3rem rgb(249 115 22 / 0.18);
+    }
+
+    50% {
+        box-shadow: 0 0 0 0.55rem rgb(249 115 22 / 0.06);
+    }
+}
+
+.dark .eec-timeline__dot {
+    background: #111827;
+    box-shadow: 0 0 0 4px #1f2937;
+}
+
+.dark .eec-timeline__dot--latest {
+    background: var(--eec-timeline-line);
+    box-shadow: 0 0 0 4px #1f2937, 0 0 0 9px rgb(249 115 22 / 0.16);
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .eec-timeline__wave path {
+        animation: none;
+        stroke-dashoffset: 0;
+    }
+
+    .eec-timeline__dot {
+        animation: none;
+        transform: none;
+    }
+
+    .eec-timeline__card {
+        animation: none;
+        opacity: 1;
+        transform: none;
+    }
+
+    .eec-timeline__now-dot {
+        animation: none;
+    }
+}

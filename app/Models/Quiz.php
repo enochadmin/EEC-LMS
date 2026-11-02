@@ -11,6 +11,7 @@ class Quiz extends Model
 
     protected $fillable = [
         'training_module_id',
+        'lesson_id',
         'title',
         'passing_score',
         'time_limit_minutes',
@@ -32,6 +33,11 @@ class Quiz extends Model
     public function module()
     {
         return $this->belongsTo(TrainingModule::class, 'training_module_id');
+    }
+
+    public function lesson()
+    {
+        return $this->belongsTo(Lesson::class);
     }
 
     public function questions()

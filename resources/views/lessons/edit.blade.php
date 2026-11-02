@@ -45,39 +45,20 @@
                         @enderror
                     </div>
 
-                    <!-- File Attachments Section -->
+                    <!-- Media: any number of videos and PDFs, plus what is already stored -->
                     <div class="border-t border-gray-200 pt-6">
-                        <h3 class="text-lg font-medium text-gray-900 mb-4">{{ __('Media & Attachments') }}</h3>
-                        
+                        <h3 class="text-lg font-medium text-gray-900 mb-1">{{ __('Media & Attachments') }}</h3>
+                        <p class="text-sm text-gray-500 mb-4">
+                            {{ __('Anything you add here is appended to the lesson. Tick "Delete" to remove a file that is already stored; the first video in the list plays first.') }}
+                        </p>
+
                         <div class="space-y-4">
-                            <!-- Video File (MP4) -->
-                            <div>
-                                <label class="block text-sm font-medium text-gray-700 mb-2">
-                                    {{ __('Video File (MP4)') }}
-                                    <span class="text-xs text-gray-500">(Max: 30MB — MP4, MOV, AVI, WMV)</span>
-                                </label>
-                                @if($lesson->video_path)
-                                    <div class="mb-2 p-3 bg-gray-50 rounded-md flex items-center justify-between">
-                                        <div class="flex items-center space-x-2">
-                                            <svg class="h-5 w-5 text-blue-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 10l4.553-2.276A1 1 0 0121 8.618v6.764a1 1 0 01-1.447.894L15 14M5 18h8a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z"></path>
-                                            </svg>
-                                            <a href="{{ Storage::url($lesson->video_path) }}" target="_blank" class="text-sm text-indigo-600 hover:underline">
-                                                View Video
-                                            </a>
-                                        </div>
-                                        <label class="flex items-center text-sm text-red-600 cursor-pointer">
-                                            <input type="checkbox" name="remove_video" value="1" class="mr-1">
-                                            Remove
-                                        </label>
-                                    </div>
-                                @endif
-                                <input type="file" name="video_file" accept=".mp4,.avi,.mov,.wmv"
-                                    class="block w-full text-sm text-gray-500 file:mr-4 file:py-2 file:px-4 file:rounded-md file:border-0 file:text-sm file:font-semibold file:bg-indigo-50 file:text-indigo-700 hover:file:bg-indigo-100" />
-                                @error('video_file')
-                                    <p class="text-sm text-red-600 mt-1">{{ $message }}</p>
-                                @enderror
-                            </div>
+                            <x-media-uploads name="video_files" kind="video" accept=".mp4,.mov,.avi,.wmv,.webm"
+                                :label="__('Videos')"
+                                :hint="__('Add the videos in the order they should be watched. Up to 30MB each; one save can carry about :limit in total.', ['limit' => ini_get('post_max_size')])"
+                                :existing="$lesson->videos()"
+                                :max-file-size="30 * 1024 * 1024"
+                                max-label="30MB" />
 
                             <!-- YouTube Links (multiple) -->
                             @php
@@ -110,43 +91,20 @@
                                 <button type="button" @click="links.push('')" class="text-xs text-indigo-600 hover:underline">
                                     + {{ __('Add Video') }}
                                 </button>
-                                <p class="mt-1 text-xs text-gray-500">You can upload a video file OR provide one or more YouTube links.</p>
+                                <p class="mt-1 text-xs text-gray-500">You can upload video files OR provide one or more YouTube links.</p>
                                 @error('youtube_links.*')
                                     <p class="text-sm text-red-600 mt-1">{{ $message }}</p>
                                 @enderror
                             </div>
 
-                            <!-- PDF File -->
-                            <div>
-                                <label class="block text-sm font-medium text-gray-700 mb-2">
-                                    {{ __('PDF File') }}
-                                    <span class="text-xs text-gray-500">(Max: 10MB)</span>
-                                </label>
-                                @if($lesson->pdf_file_path)
-                                    <div class="mb-2 p-3 bg-gray-50 rounded-md flex items-center justify-between">
-                                        <div class="flex items-center space-x-2">
-                                            <svg class="h-5 w-5 text-red-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7 21h10a2 2 0 002-2V9.414a1 1 0 00-.293-.707l-5.414-5.414A1 1 0 0012.586 3H7a2 2 0 00-2 2v14a2 2 0 002 2z"></path>
-                                            </svg>
-                                            <a href="{{ Storage::url($lesson->pdf_file_path) }}" target="_blank" class="text-sm text-indigo-600 hover:underline">
-                                                View PDF
-                                            </a>
-                                        </div>
-                                        <label class="flex items-center text-sm text-red-600 cursor-pointer">
-                                            <input type="checkbox" name="remove_pdf" value="1" class="mr-1">
-                                            Remove
-                                        </label>
-                                    </div>
-                                @endif
-                                <input type="file" name="pdf_file" accept=".pdf"
-                                    class="block w-full text-sm text-gray-500 file:mr-4 file:py-2 file:px-4 file:rounded-md file:border-0 file:text-sm file:font-semibold file:bg-indigo-50 file:text-indigo-700 hover:file:bg-indigo-100" />
-                                @error('pdf_file')
-                                    <p class="text-sm text-red-600 mt-1">{{ $message }}</p>
-                                @enderror
-                            </div>
+                            <x-media-uploads name="pdf_files" kind="document" accept=".pdf"
+                                :label="__('PDF documents')"
+                                :hint="__('Add as many PDFs as this lesson needs. Up to 10MB per file.')"
+                                :existing="$lesson->documents()"
+                                :max-file-size="10 * 1024 * 1024"
+                                max-label="10MB" />
                         </div>
                     </div>
-
                     <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
                         <div>
                             <label class="block text-sm font-medium text-gray-700">{{ __('Display Order') }}</label>

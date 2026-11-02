@@ -27,6 +27,8 @@ class ModuleCompletionApprovalController extends Controller
     {
         $user = $request->user();
 
+        abort_unless($user->hasRole('learner') && ! $user->hasRole('admin'), 403);
+
         $assignment = AssignedModule::where('training_module_id', $module->id)
             ->where('user_id', $user->id)
             ->first();
@@ -73,13 +75,17 @@ class ModuleCompletionApprovalController extends Controller
 
         $assignment = AssignedModule::where('training_module_id', $module->id)
             ->where('user_id', $user->id)
-            ->with('assigner')
             ->first();
 
-        $reviewer = $assignment?->assigner ?? $module->creator;
+        $reviewer = $assignment
+            ? app(\App\Services\WorkflowNotificationService::class)->primaryCourseReviewer($assignment)
+            : $module->creator;
 
         if ($reviewer) {
-            $reviewer->notify(new \App\Notifications\ModuleCompletionApprovalRequestNotification($module, $user));
+            app(\App\Services\WorkflowNotificationService::class)->send(
+                $reviewer,
+                new \App\Notifications\ModuleCompletionApprovalRequestNotification($module, $user),
+            );
         }
 
         return redirect()->back()->with('status', 'Module completion request submitted. Waiting for instructor approval.');
@@ -151,7 +157,7 @@ class ModuleCompletionApprovalController extends Controller
             filled($data['valid_until'] ?? null) ? \Illuminate\Support\Carbon::parse($data['valid_until']) : null,
         );
 
-        $learner->notify(new WorkflowNotification(
+        app(\App\Services\WorkflowNotificationService::class)->send($learner, new WorkflowNotification(
             type: 'module_approved',
             message: "Your completion of '{$module->title}' was approved. Your certificate is ready.",
             url: route('certificates.index'),
@@ -183,7 +189,7 @@ class ModuleCompletionApprovalController extends Controller
             'notes' => $data['reason'],
         ]);
 
-        $approval->learner->notify(new WorkflowNotification(
+        app(\App\Services\WorkflowNotificationService::class)->send($approval->learner, new WorkflowNotification(
             type: 'module_rejected',
             message: "Your completion of '{$approval->module->title}' was not approved: {$data['reason']}",
             url: route('modules.show', $approval->module),

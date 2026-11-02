@@ -4,6 +4,8 @@ namespace App\Http\Controllers;
 
 use App\Models\AssignedModule;
 use App\Models\Certificate;
+use App\Models\Department;
+use App\Models\EnrollmentRequest;
 use App\Models\KnowledgeFile;
 use App\Models\LearningTimeLog;
 use App\Models\Lesson;
@@ -14,32 +16,50 @@ use App\Models\Quiz;
 use App\Models\TrainingModule;
 use App\Models\User;
 use App\Models\UserAnswer;
+use App\Services\InstructorInsightsService;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Pagination\LengthAwarePaginator;
 
 class DashboardController extends Controller
 {
     public function __invoke()
     {
         $user = auth()->user();
+
+        if ($user->hasRole('admin')) {
+            return $this->adminDashboard();
+        }
+
         $isRealAdmin = $user->hasRole('admin');
         $isInstructor = $user->hasRole('instructor');
 
         $managedAssignments = collect();
         $managedModuleIds = collect();
         $managedLearnerIds = collect();
+        $instructorInsights = null;
 
         if ($isInstructor && !$isRealAdmin) {
+            $insights = app(InstructorInsightsService::class);
+
             $managedAssignments = AssignedModule::where('assigned_by', $user->id)
                 ->get(['id', 'training_module_id', 'user_id']);
-            $managedModuleIds = $managedAssignments->pluck('training_module_id')->unique()->values();
-            $managedLearnerIds = $managedAssignments->pluck('user_id')->unique()->values();
+
+            // A course belongs to an instructor when they created it, advise it,
+            // or enrolled learners into it — not only when they pressed "assign".
+            $managedModuleIds = collect($insights->managedModuleIds($user));
+
+            $managedLearnerIds = AssignedModule::whereIn('training_module_id', $managedModuleIds->all())
+                ->pluck('user_id')
+                ->unique()
+                ->values();
         }
         $departmentData = ($departmentData ?? collect())->values();
 
         $learnerModuleIds = $user->assignedModules()->pluck('training_module_id')->unique();
 
-        // Determine if we should show admin/instructor reports
-        $showReports = $isRealAdmin || ($isInstructor && $managedAssignments->isNotEmpty());
+        // Instructors see their teaching dashboard as soon as they own a course,
+        // even before anyone is enrolled in it.
+        $showReports = $isRealAdmin || ($isInstructor && $managedModuleIds->isNotEmpty());
 
         $managedModuleIdArray = $managedModuleIds->all();
         $managedLearnerIdArray = $managedLearnerIds->all();
@@ -56,7 +76,7 @@ class DashboardController extends Controller
                 'total_knowledge_files' => KnowledgeFile::count(),
                 'total_users' => User::count(),
                 'total_assignments' => AssignedModule::count(),
-                'total_certificates' => Certificate::count(),
+                'total_certificates' => Certificate::whereHas('user', fn ($query) => $query->role('learner'))->count(),
             ];
         } elseif ($showReports && $isInstructor) {
             $stats = [
@@ -135,7 +155,8 @@ class DashboardController extends Controller
                     ->take(10)
                     ->values();
 
-                $adminStats['certified_users'] = Certificate::distinct('user_id')->count('user_id');
+                $adminStats['certified_users'] = Certificate::whereHas('user', fn ($query) => $query->role('learner'))
+                    ->distinct('user_id')->count('user_id');
                 $adminStats['total_questions_answered'] = UserAnswer::count();
 
                 $adminStats['quizzes_completed'] = DB::table('user_answers')
@@ -171,6 +192,7 @@ class DashboardController extends Controller
                     ->get();
 
                 $adminStats['recent_certificates'] = Certificate::with(['user', 'module'])
+                    ->whereHas('user', fn ($query) => $query->role('learner'))
                     ->latest()
                     ->take(10)
                     ->get();
@@ -289,10 +311,11 @@ class DashboardController extends Controller
                     ->take(10)
                     ->get();
 
+                // Instructors only ever see the certificates they signed off,
+                // never the institute-wide list.
                 $adminStats['recent_certificates'] = Certificate::with(['user', 'module'])
-                    ->whereIn('user_id', $managedLearnerIdArray)
-                    ->whereIn('training_module_id', $managedModuleIdArray)
-                    ->latest()
+                    ->where('issued_by', $user->id)
+                    ->latest('issued_at')
                     ->take(10)
                     ->get();
 
@@ -643,6 +666,15 @@ class DashboardController extends Controller
             }
         }
 
+        // Instructor teaching dashboard: their courses, the top performer, what
+        // needs attention and what to do next. Admins keep the institute view.
+        if ($isInstructor && !$isRealAdmin) {
+            $instructorInsights = app(InstructorInsightsService::class)->overview($user);
+            $instructorInsights['courses_paginated'] = $this->paginateCollection($instructorInsights['courses'], 4, 'courses_page');
+            $instructorInsights['attention_paginated'] = $this->paginateCollection($instructorInsights['attention'], 3, 'attention_page');
+            $instructorInsights['recommendations_paginated'] = $this->paginateCollection(collect($instructorInsights['recommendations']), 3, 'recommendations_page');
+        }
+
         return view('dashboard', [
             'stats' => $stats,
             'userStats' => $userStats,
@@ -659,6 +691,75 @@ class DashboardController extends Controller
             'topLearnersMonth' => $topLearnersMonth,
             'topLearnersQuarter' => $topLearnersQuarter,
             'resume' => $resume,
+            // Null for admins and learners; drives the instructor-only panels.
+            'instructorInsights' => $instructorInsights,
+        ]);
+    }
+
+    private function paginateCollection($items, int $perPage, string $pageName): LengthAwarePaginator
+    {
+        $page = LengthAwarePaginator::resolveCurrentPage($pageName);
+
+        return new LengthAwarePaginator(
+            $items->forPage($page, $perPage)->values(),
+            $items->count(),
+            $perPage,
+            $page,
+            [
+                'path' => request()->url(),
+                'pageName' => $pageName,
+                'query' => request()->query(),
+            ]
+        );
+    }
+
+    private function adminDashboard()
+    {
+        $learner = fn ($query) => $query->role('learner');
+
+        $dashboard = [
+            'counts' => [
+                'users' => User::count(),
+                'learners' => User::role('learner')->count(),
+                'departments' => Department::count(),
+                'active_courses' => TrainingModule::where('status', 'published')->count(),
+                'enrollments' => AssignedModule::whereHas('user', $learner)->count(),
+                'pending_requests' => EnrollmentRequest::where('status', 'pending')
+                    ->whereHas('user', $learner)
+                    ->count(),
+                'certificates' => Certificate::whereHas('user', $learner)->count(),
+                'certified_learners' => Certificate::whereHas('user', $learner)
+                    ->distinct('user_id')
+                    ->count('user_id'),
+            ],
+            'learners' => User::role('learner')
+                ->with('department')
+                ->latest()
+                ->paginate(5, ['*'], 'learners_page'),
+            'departments' => Department::withCount(['users as learners_count' => $learner])
+                ->orderBy('name')
+                ->paginate(5, ['*'], 'departments_page'),
+            'courses' => TrainingModule::withCount([
+                    'assignments as learner_enrollments_count' => fn ($query) => $query->whereHas('user', $learner),
+                ])
+                ->orderByDesc('learner_enrollments_count')
+                ->orderBy('title')
+                ->paginate(5, ['*'], 'courses_page'),
+            'enrollments' => AssignedModule::with(['user.department', 'module'])
+                ->whereHas('user', $learner)
+                ->latest()
+                ->paginate(5, ['*'], 'enrollments_page'),
+            'requests' => EnrollmentRequest::with(['user.department', 'module'])
+                ->where('status', 'pending')
+                ->whereHas('user', $learner)
+                ->latest()
+                ->paginate(5, ['*'], 'requests_page'),
+        ];
+
+        return view('dashboard', [
+            'isAdminDashboard' => true,
+            'adminDashboard' => $dashboard,
+            'instructorInsights' => null,
         ]);
     }
 }

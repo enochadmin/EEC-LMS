@@ -13,6 +13,11 @@
                 </div>
             </div>
 
+            {{-- Learning history: the courses this learner has completed. --}}
+            <div class="p-4 sm:p-8 bg-white shadow sm:rounded-lg">
+                @include('profile.partials.learning-history', ['history' => $history, 'compact' => true])
+            </div>
+
             <div class="p-4 sm:p-8 bg-white shadow sm:rounded-lg">
                 <div class="max-w-xl">
                     @include('profile.partials.update-password-form')

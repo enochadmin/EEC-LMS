@@ -2,20 +2,20 @@
     <div class="px-4 sm:px-6 lg:px-8">
         <div class="flex justify-between h-16">
             <div class="flex items-center">
-                <!-- Sidebar toggle button (mobile & desktop) -->
-                <button @click="$store.sidebar.open = !$store.sidebar.open" class="p-2 rounded-md text-gray-400 hover:text-gray-500 hover:bg-gray-100 focus:outline-none focus:ring-2 focus:ring-inset focus:ring-indigo-500">
-                    <svg x-show="$store.sidebar.open" class="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                        <!-- Icon: three lines (expanded) -->
-                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h10M4 18h8" />
-                    </svg>
-                    <svg x-show="!$store.sidebar.open" class="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                        <!-- Icon: hamburger (collapsed) -->
+                <!-- Reopen control appears only after the sidebar is closed. -->
+                <button x-show="!$store.sidebar.open" x-cloak
+                        @click="$store.sidebar.open = true"
+                        type="button"
+                        aria-label="Open sidebar"
+                        aria-controls="app-sidebar"
+                        class="mr-3 p-2 rounded-md text-gray-500 hover:text-gray-700 hover:bg-gray-100 focus:outline-none focus:ring-2 focus:ring-indigo-500">
+                    <svg class="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16" />
                     </svg>
                 </button>
 
                 <!-- Page Title -->
-                <div class="ml-4 lg:ml-0">
+                <div>
                     <h1 class="text-xl font-semibold text-gray-900">
                         @if(isset($header))
                             {{ $header }}

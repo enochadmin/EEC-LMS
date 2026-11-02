@@ -1,6 +1,7 @@
 <?php
 
 use App\Http\Controllers\AssignmentController;
+use App\Http\Controllers\AssignmentWorkController;
 use App\Http\Controllers\ActivityLogController;
 use App\Http\Controllers\BrandingController;
 use App\Http\Controllers\CertificateController;
@@ -122,6 +123,7 @@ Route::get('/reports/export', [ReportController::class, 'export'])->name('report
 
     // Profile routes
     Route::get('/profile', [ProfileController::class, 'edit'])->name('profile.edit');
+    Route::get('/profile/history', [ProfileController::class, 'history'])->name('profile.history');
     Route::patch('/profile', [ProfileController::class, 'update'])->name('profile.update');
     Route::delete('/profile', [ProfileController::class, 'destroy'])->name('profile.destroy');
 
@@ -146,6 +148,18 @@ Route::get('/reports/export', [ReportController::class, 'export'])->name('report
     Route::post('modules/{module}/assign', [AssignmentController::class, 'assign'])
         ->middleware('permission:assign modules')
         ->name('modules.assign');
+
+    Route::get('modules/{module}/coursework', [AssignmentWorkController::class, 'index'])->name('coursework.index');
+    Route::post('modules/{module}/coursework', [AssignmentWorkController::class, 'store'])->name('coursework.store');
+    Route::get('coursework/{assignment}', [AssignmentWorkController::class, 'show'])->name('coursework.show');
+    Route::post('coursework/{assignment}/submit', [AssignmentWorkController::class, 'submit'])->name('coursework.submit');
+    Route::post('coursework/{assignment}/discussions', [AssignmentWorkController::class, 'discuss'])->name('coursework.discuss');
+    Route::post('discussions/{discussion}/comments', [AssignmentWorkController::class, 'comment'])->name('coursework.comments.store');
+    Route::post('peer-reviews/{peerReview}', [AssignmentWorkController::class, 'reviewPeer'])->name('peer-reviews.submit');
+    Route::get('coursework/{assignment}/review', [AssignmentWorkController::class, 'instructorReview'])->name('coursework.review');
+    Route::patch('submissions/{submission}/grade', [AssignmentWorkController::class, 'grade'])->name('submissions.grade');
+    Route::patch('peer-reviews/{peerReview}/moderate', [AssignmentWorkController::class, 'moderatePeerReview'])->name('peer-reviews.moderate');
+    Route::get('submissions/{submission}/download', [AssignmentWorkController::class, 'download'])->name('submissions.download');
 
     // Lessons
     Route::get('lessons', [LessonController::class, 'index'])->name('lessons.index');

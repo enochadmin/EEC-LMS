@@ -15,10 +15,12 @@ class AssignedModule extends Model
         'assigned_by',
         'due_date',
         'status',
+        'cycle_number',
     ];
 
     protected $casts = [
         'due_date' => 'date',
+        'cycle_number' => 'integer',
     ];
 
     public function module()

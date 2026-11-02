@@ -89,7 +89,12 @@
             @else
                 <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-5">
                     @foreach($modules as $module)
-                        @php $isPending = in_array($module->id, $pendingIds, true); @endphp
+                        @php
+                            $isPending = in_array($module->id, $pendingIds, true);
+                            $prereq = $prerequisiteState[$module->id] ?? null;
+                            $isLocked = $prereq['locked'] ?? false;
+                            $missingPrereqs = $prereq['missing'] ?? collect();
+                        @endphp
                         <div class="bg-white shadow-sm sm:rounded-lg overflow-hidden flex flex-col hover:shadow-md transition-shadow">
                             <div class="h-1.5 bg-gradient-to-r from-indigo-500 to-violet-500"></div>
 
@@ -98,8 +103,16 @@
                                     <span class="inline-flex px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase tracking-wide bg-indigo-50 text-indigo-700">
                                         {{ $module->category?->name ?? __('Uncategorised') }}
                                     </span>
-                                    <span class="text-[11px] text-gray-500 whitespace-nowrap">
-                                        {{ $module->duration_minutes ? $module->duration_minutes . ' min' : '' }}
+                                    <span class="flex items-center gap-2">
+                                        @if($isLocked)
+                                            <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase tracking-wide bg-amber-50 text-amber-700 border border-amber-200">
+                                                <svg class="h-3 w-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" /></svg>
+                                                {{ __('Prerequisite') }}
+                                            </span>
+                                        @endif
+                                        <span class="text-[11px] text-gray-500 whitespace-nowrap">
+                                            {{ $module->duration_minutes ? $module->duration_minutes . ' min' : '' }}
+                                        </span>
                                     </span>
                                 </div>
 
@@ -136,6 +149,20 @@
                                         <svg class="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" /></svg>
                                         {{ __('Request pending approval') }}
                                     </span>
+                                @elseif($isLocked)
+                                    <div class="space-y-2">
+                                        <p class="text-xs text-gray-600">
+                                            {{ __('Complete first:') }}
+                                            @foreach($missingPrereqs as $missingPrereq)
+                                                <a href="{{ route('modules.show', $missingPrereq) }}"
+                                                   class="font-medium text-indigo-600 hover:text-indigo-800">{{ $missingPrereq->title }}</a>@if(! $loop->last), @endif
+                                            @endforeach
+                                        </p>
+                                        <button type="button" disabled
+                                                class="w-full inline-flex justify-center items-center px-4 py-2 bg-gray-200 border border-transparent rounded-md font-semibold text-xs text-gray-500 uppercase tracking-widest cursor-not-allowed">
+                                            {{ __('Enrollment locked') }}
+                                        </button>
+                                    </div>
                                 @else
                                     <form action="{{ route('modules.enroll', $module) }}" method="POST"
                                           data-confirm="Send an enrolment request for '{{ $module->title }}' to the instructor?"

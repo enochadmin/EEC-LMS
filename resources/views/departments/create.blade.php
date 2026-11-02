@@ -18,6 +18,28 @@
                         @enderror
                     </div>
 
+                    <div>
+                        <label class="block text-sm font-medium text-gray-700">{{ __('Location') }}</label>
+                        <input name="location" value="{{ old('location') }}" placeholder="{{ __('Building, campus, or office location') }}"
+                            class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-indigo-500 focus:ring-indigo-500" />
+                        @error('location')
+                            <p class="mt-1 text-sm text-red-600">{{ $message }}</p>
+                        @enderror
+                    </div>
+
+                    <div>
+                        <label class="block text-sm font-medium text-gray-700">{{ __('Department head') }}</label>
+                        <select name="department_head_id" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-indigo-500 focus:ring-indigo-500">
+                            <option value="">{{ __('Select later') }}</option>
+                            @foreach($users as $user)
+                                <option value="{{ $user->id }}" @selected(old('department_head_id') == $user->id)>{{ $user->name }} ({{ $user->email }})</option>
+                            @endforeach
+                        </select>
+                        @error('department_head_id')
+                            <p class="mt-1 text-sm text-red-600">{{ $message }}</p>
+                        @enderror
+                    </div>
+
                     <div class="flex items-center justify-end gap-3">
                         <a href="{{ route('departments.index') }}" class="text-gray-600 hover:underline">Cancel</a>
                         <button type="submit" class="inline-flex items-center px-4 py-2 bg-indigo-600 text-white text-sm font-medium rounded-md hover:bg-indigo-500">Create</button>

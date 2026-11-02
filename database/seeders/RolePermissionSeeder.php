@@ -19,6 +19,7 @@ class RolePermissionSeeder extends Seeder
             'manage lessons',
             'manage quizzes',
             'assign modules',
+            'approve enrollments',
             'manage knowledge',
             'view certificates',
             'issue certificates',
@@ -31,13 +32,18 @@ class RolePermissionSeeder extends Seeder
         }
 
         $roles = [
-            'admin' => $permissions,
+            'admin' => array_values(array_diff($permissions, [
+                'assign modules',
+                'approve enrollments',
+                'view certificates',
+            ])),
             'instructor' => [
                 'manage modules',
                 'manage lessons',
                 'manage quizzes',
                 'manage knowledge',
                 'assign modules',
+                'approve enrollments',
                 'issue certificates',
             ],
             'instructor_manager' => [
@@ -45,6 +51,7 @@ class RolePermissionSeeder extends Seeder
                 'manage lessons',
                 'manage quizzes',
                 'assign modules',
+                'approve enrollments',
                 'assign advisors',
                 'manage knowledge',
                 'issue certificates',

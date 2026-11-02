@@ -6,6 +6,7 @@ use App\Models\Category;
 use App\Models\Department;
 use App\Models\EnrollmentRequest;
 use App\Models\TrainingModule;
+use App\Services\PrerequisiteService;
 use Illuminate\Http\Request;
 
 /**
@@ -34,7 +35,7 @@ class DiscoverController extends Controller
             ->where('status', 'pending')
             ->pluck('training_module_id');
 
-        $query = TrainingModule::with(['category', 'creator.department'])
+        $query = TrainingModule::with(['category', 'creator.department', 'prerequisites:id,title'])
             ->withCount(['lessons', 'quizzes'])
             ->where('status', 'published')
             ->whereNotIn('id', $assignedIds);
@@ -69,6 +70,8 @@ class DiscoverController extends Controller
             'categories' => Category::orderBy('name')->get(),
             'departments' => Department::orderBy('name')->get(),
             'pendingIds' => $pendingIds->all(),
+            // Which courses are locked for this learner, and why.
+            'prerequisiteState' => app(PrerequisiteService::class)->stateFor($user, $modules->items()),
         ]);
     }
 }

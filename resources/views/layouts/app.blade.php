@@ -7,6 +7,9 @@
 
         <title>{{ $title ?? config('app.name', 'Laravel') }}</title>
 
+        {{-- Kept inline so hidden Alpine blocks stay hidden even when the compiled CSS is stale. --}}
+        <style>[x-cloak] { display: none !important; }</style>
+
         <!-- Fonts -->
         <link rel="preconnect" href="https://fonts.bunny.net">
         <link href="https://fonts.bunny.net/css?family=figtree:400,500,600&display=swap" rel="stylesheet" />
@@ -57,14 +60,14 @@
             <!-- Main Content -->
             <div 
                 x-data 
-                class="flex flex-col flex-1 transition-[margin-left] duration-300 ease-in-out"
-                :class="{ 'lg:ml-64': $store.sidebar.open, 'lg:ml-0': !$store.sidebar.open }">
+                class="flex min-w-0 flex-1 flex-col transition-[margin-left] duration-300 ease-in-out"
+                :class="{ 'lg:ml-64 lg:flex-none lg:w-[calc(100%-16rem)]': $store.sidebar.open, 'lg:ml-0 lg:flex-none lg:w-full': !$store.sidebar.open }">
                 <!-- Navbar -->
                 @include('layouts.navigation')
 
                 <!-- Page Content -->
-                <main class="flex-1 bg-gray-100 dark:bg-gray-900">
-                    <div class="w-full px-4 sm:px-6 lg:px-8 py-6">
+                <main class="min-w-0 flex-1 bg-gray-100 dark:bg-gray-900">
+                    <div class="w-full min-w-0 px-4 py-6 sm:px-6 lg:px-8">
                         @if(session('status'))
                             <div class="mb-4 bg-green-100 border border-green-400 text-green-700 px-4 py-3 rounded relative" role="alert">
                                 <span class="block sm:inline">{{ session('status') }}</span>

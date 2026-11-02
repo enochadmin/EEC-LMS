@@ -6,6 +6,7 @@ use App\Models\AssignedModule;
 use App\Models\Certificate;
 use App\Models\Department;
 use App\Models\LearningTimeLog;
+use App\Models\KnowledgeFile;
 use App\Models\ModuleProgress;
 use App\Models\TrainingModule;
 use App\Models\User;
@@ -56,6 +57,7 @@ class ReportController extends Controller
             $allowedIds = AssignedModule::where('assigned_by', $user->id)
                 ->pluck('training_module_id')
                 ->merge(TrainingModule::where('created_by', $user->id)->pluck('id'))
+                ->merge($user->advisedModules()->pluck('training_modules.id'))
                 ->unique()
                 ->values();
 
@@ -380,6 +382,42 @@ class ReportController extends Controller
 
         $timeTrackingEnabled = LearningTimeLog::whereIn('training_module_id', $moduleIds)->exists();
 
+        $recentAssignments = (clone $assignmentBase())
+            ->with(['user', 'module'])
+            ->latest()
+            ->take(8)
+            ->get();
+
+        $recentCertificates = Certificate::with(['user', 'module'])
+            ->whereIn('training_module_id', $moduleIds)
+            ->when($deptUserIds !== null, fn ($query) => $query->whereIn('user_id', $deptUserIds))
+            ->when(! $isAdmin, fn ($query) => $query->where('issued_by', $user->id))
+            ->latest('issued_at')
+            ->take(8)
+            ->get();
+
+        $recentModules = TrainingModule::with('category')
+            ->whereIn('id', $moduleIds)
+            ->latest()
+            ->take(6)
+            ->get();
+
+        $recentKnowledge = KnowledgeFile::with(['uploader', 'module', 'department'])
+            ->where(function ($query) use ($moduleIds, $user, $isAdmin, $selectedModule) {
+                if ($isAdmin) {
+                    $query->whereIn('training_module_id', $moduleIds);
+                } elseif ($selectedModule) {
+                    $query->whereIn('training_module_id', $moduleIds);
+                } else {
+                    $query->whereIn('training_module_id', $moduleIds)
+                        ->orWhere('uploaded_by', $user->id);
+                }
+            })
+            ->when($selectedDepartment !== null, fn ($query) => $query->where('department_id', $selectedDepartment))
+            ->latest()
+            ->take(6)
+            ->get();
+
         return view('reports.index', [
             'kpis' => $kpis,
             'enrollmentsByCourse' => $enrollmentsByCourse,
@@ -401,6 +439,10 @@ class ReportController extends Controller
             'to' => $to,
             'isAdmin' => $isAdmin,
             'timeTrackingEnabled' => $timeTrackingEnabled,
+            'recentAssignments' => $recentAssignments,
+            'recentCertificates' => $recentCertificates,
+            'recentModules' => $recentModules,
+            'recentKnowledge' => $recentKnowledge,
         ]);
     }
 

@@ -17,7 +17,24 @@
 
             <div class="bg-white shadow-sm sm:rounded-lg">
                 <div class="p-6">
-                    <x-search-form :route="route('admin.certificates.index')" placeholder="Search by student or module..." />
+                    @if($isAdmin)
+                        <form method="GET" action="{{ route('admin.certificates.index') }}" class="mb-6 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 items-end">
+                            <label class="text-sm text-gray-700 lg:col-span-2">{{ __('Learner name or course') }}
+                                <input type="search" name="search" value="{{ $filters['search'] ?? '' }}" placeholder="{{ __('Search certificates...') }}" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm">
+                            </label>
+                            <label class="text-sm text-gray-700">{{ __('Course') }}
+                                <select name="module_id" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm"><option value="">{{ __('All courses') }}</option>@foreach($modules as $module)<option value="{{ $module->id }}" @selected(($filters['module_id'] ?? '') == $module->id)>{{ $module->title }}</option>@endforeach</select>
+                            </label>
+                            <label class="text-sm text-gray-700">{{ __('Department') }}
+                                <select name="department_id" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm"><option value="">{{ __('All departments') }}</option>@foreach($departments as $department)<option value="{{ $department->id }}" @selected(($filters['department_id'] ?? '') == $department->id)>{{ $department->name }}</option>@endforeach</select>
+                            </label>
+                            <label class="text-sm text-gray-700">{{ __('From') }}<input type="date" name="date_from" value="{{ $filters['date_from'] ?? '' }}" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm"></label>
+                            <label class="text-sm text-gray-700">{{ __('To') }}<input type="date" name="date_to" value="{{ $filters['date_to'] ?? '' }}" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm"></label>
+                            <div class="flex gap-2 lg:col-span-6"><button type="submit" class="px-4 py-2 bg-indigo-600 text-white rounded-md hover:bg-indigo-700">{{ __('Filter') }}</button><a href="{{ route('admin.certificates.index') }}" class="px-4 py-2 text-gray-600 hover:underline">{{ __('Clear') }}</a></div>
+                        </form>
+                    @else
+                        <x-search-form :route="route('admin.certificates.index')" placeholder="Search by student or module..." />
+                    @endif
                     
                     <h3 class="text-lg font-semibold text-gray-900 mb-4">
                         @if($isAdmin)
@@ -34,6 +51,9 @@
                                     <th class="px-4 py-2">{{ __('Student') }}</th>
                                     <th class="px-4 py-2">{{ __('Module') }}</th>
                                     @if($isAdmin)
+                                        <th class="px-4 py-2">{{ __('Department') }}</th>
+                                    @endif
+                                    @if($isAdmin)
                                         <th class="px-4 py-2">{{ __('Issued By') }}</th>
                                     @endif
                                     <th class="px-4 py-2">{{ __('Issued Date') }}</th>
@@ -46,6 +66,9 @@
                                         <td class="px-4 py-2 font-mono text-xs">{{ $certificate->certificate_number }}</td>
                                         <td class="px-4 py-2 font-medium text-gray-900">{{ $certificate->user->name }}</td>
                                         <td class="px-4 py-2 text-gray-600">{{ $certificate->module->title }}</td>
+                                        @if($isAdmin)
+                                            <td class="px-4 py-2 text-gray-600">{{ $certificate->user->department?->name ?? __('Unassigned') }}</td>
+                                        @endif
                                         @if($isAdmin)
                                             <td class="px-4 py-2 text-gray-600">
                                                 {{ $certificate->issuer?->name ?? __('System') }}
@@ -78,7 +101,7 @@
                                     </tr>
                                 @empty
                                     <tr>
-                                        <td colspan="5" class="px-4 py-6 text-center text-gray-500">
+                                        <td colspan="{{ $isAdmin ? 7 : 5 }}" class="px-4 py-6 text-center text-gray-500">
                                             {{ __('No certificates found.') }}
                                         </td>
                                     </tr>

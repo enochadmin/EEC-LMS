@@ -5,7 +5,10 @@
         </h2>
     </x-slot>
 
-    <div class="py-4">
+    @if($isAdminDashboard ?? false)
+        @include('dashboard.admin')
+    @else
+    <div class="min-w-0 py-4">
         <div class="max-w-7xl mx-auto sm:px-6 lg:px-8">
             <!-- Statistics Cards -->
             <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6 mb-8">
@@ -74,8 +77,8 @@
                 </div>
                 @endif
 
-                <!-- Certificates -->
-                <a href="{{ route('certificates.index') }}" class="block transform transition hover:scale-105">
+                <!-- Certificates: instructors only ever see the ones they issued -->
+                <a href="{{ auth()->user()->can('issue certificates') ? route('admin.certificates.index') : route('certificates.index') }}" class="block transform transition hover:scale-105">
                     <div class="bg-white overflow-hidden shadow-sm sm:rounded-lg">
                         <div class="p-6">
                             <div class="flex items-center">
@@ -86,11 +89,16 @@
                                 </div>
                                 <div class="ml-5 w-0 flex-1">
                                     <dl>
-                                        <dt class="text-sm font-medium text-gray-500 truncate">Certificates</dt>
-                                        @if($showReports)
+                                        @if(!empty($instructorInsights))
+                                            <dt class="text-sm font-medium text-gray-500 truncate">{{ __('Certificate Issued') }}</dt>
+                                            <dd class="text-lg font-semibold text-gray-900">{{ $instructorInsights['certificates_issued'] }}</dd>
+                                            <dd class="text-xs text-gray-500">{{ __('issued by you') }}</dd>
+                                        @elseif($showReports)
+                                            <dt class="text-sm font-medium text-gray-500 truncate">Certificates</dt>
                                             <dd class="text-lg font-semibold text-gray-900">{{ $stats['total_certificates'] }}</dd>
                                             <dd class="text-xs text-gray-500">{{ $adminStats['certified_users'] ?? 0 }} users certified</dd>
                                         @else
+                                            <dt class="text-sm font-medium text-gray-500 truncate">Certificates</dt>
                                             <dd class="text-lg font-semibold text-gray-900">{{ $userStats['my_certificates'] ?? 0 }}</dd>
                                             <dd class="text-xs text-gray-500">My certificates</dd>
                                         @endif
@@ -129,6 +137,14 @@
                 </a>
             </div>
 
+            {{-- Instructor teaching overview: their courses, top performer,
+                 what needs attention and what to do next. --}}
+            @if(!empty($instructorInsights))
+                @include('dashboard.partials.instructor-overview', ['insights' => $instructorInsights])
+            @endif
+
+            {{-- Instructors use the Reports page for the detailed activity and analytics panels below. --}}
+            @if(empty($instructorInsights))
             @if($showReports)
             <!-- Admin Reporting Section -->
             <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-8">
@@ -372,21 +388,40 @@
                     </div>
                 </div>
 
-                <!-- Recent Certificates -->
+                <!-- Recent Certificates: for instructors, only their own -->
                 <div class="bg-white shadow-sm sm:rounded-lg">
                     <div class="p-6">
-                        <h3 class="text-lg font-semibold text-gray-900 mb-4">Recent Certificates</h3>
+                        <div class="flex items-center justify-between gap-3 mb-4">
+                            <h3 class="text-lg font-semibold text-gray-900">
+                                {{ !empty($instructorInsights) ? __('Certificate Issued') : __('Recent Certificates') }}
+                            </h3>
+                            @if(auth()->user()->can('issue certificates'))
+                                <a href="{{ route('admin.certificates.index') }}" class="text-sm text-indigo-600 hover:text-indigo-800">
+                                    {{ __('View all') }} &rarr;
+                                </a>
+                            @endif
+                        </div>
                         <div class="space-y-3">
                             @forelse($adminStats['recent_certificates'] ?? [] as $certificate)
-                                <div class="flex items-center justify-between text-sm">
-                                    <div>
-                                        <p class="font-medium text-gray-900">{{ $certificate->user->name }}</p>
-                                        <p class="text-gray-500">{{ $certificate->module->title }}</p>
+                                <div class="flex items-center justify-between gap-3 text-sm">
+                                    <div class="min-w-0">
+                                        <p class="font-medium text-gray-900 truncate">{{ $certificate->user->name ?? __('Unknown learner') }}</p>
+                                        <p class="text-gray-500 truncate">{{ $certificate->module->title ?? __('Deleted course') }}</p>
                                     </div>
-                                    <span class="text-gray-400">{{ $certificate->created_at->diffForHumans() }}</span>
+                                    <div class="shrink-0 text-right">
+                                        <a href="{{ route('certificates.view', $certificate) }}"
+                                            class="text-xs font-medium text-indigo-600 hover:text-indigo-800">
+                                            {{ $certificate->certificate_number }}
+                                        </a>
+                                        <p class="text-xs text-gray-400">
+                                            {{ ($certificate->issued_at ?? $certificate->created_at)?->diffForHumans() }}
+                                        </p>
+                                    </div>
                                 </div>
                             @empty
-                                <p class="text-sm text-gray-500">No recent certificates</p>
+                                <p class="text-sm text-gray-500">
+                                    {{ !empty($instructorInsights) ? __('You have not issued any certificates yet.') : __('No recent certificates') }}
+                                </p>
                             @endforelse
                         </div>
                     </div>
@@ -500,10 +535,13 @@
                     </div>
                 </div>
             </div>
+            @endif
         </div>
     </div>
+    @endif
 </x-app-layout>
 
+@unless($isAdminDashboard ?? false)
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
     <script>
         (function(){
@@ -593,3 +631,4 @@
             }
         })();
     </script>
+@endunless

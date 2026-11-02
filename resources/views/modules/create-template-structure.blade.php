@@ -116,6 +116,26 @@
                         @error('description')<p class="text-sm text-red-600 mt-1">{{ $message }}</p>@enderror
                     </div>
 
+                    <div>
+                        <label class="block text-sm font-medium text-gray-700">{{ __('Course type') }}</label>
+                        <select name="course_type" required class="mt-1 block w-full rounded-md border-gray-300 shadow-sm">
+                            <option value="sequential" @selected(old('course_type', $draft['course_type'] ?? 'sequential') === 'sequential')>{{ __('Sequential — lessons unlock in order after approval') }}</option>
+                            <option value="free" @selected(old('course_type', $draft['course_type'] ?? null) === 'free')>{{ __('Free — all lessons unlock after enrollment approval') }}</option>
+                        </select>
+                        <p class="mt-1 text-xs text-gray-500">{{ __('You can attach quizzes to individual lessons after creating the course.') }}</p>
+                        @error('course_type')<p class="text-sm text-red-600 mt-1">{{ $message }}</p>@enderror
+                    </div>
+
+                    @include('modules.partials.assignment-settings', ['module' => (object) [
+                        'assignment_submission_required' => $draft['assignment_submission_required'] ?? false,
+                        'peer_feedback_required' => $draft['peer_feedback_required'] ?? false,
+                    ]])
+
+                    @include('modules.partials.prerequisite-field', [
+                        'prerequisiteOptions' => $prerequisiteOptions,
+                        'selectedPrerequisites' => $draft['prerequisites'] ?? [],
+                    ])
+
                     <div class="w-full sm:w-1/2">
                         <label class="block text-sm font-medium text-gray-700">{{ __('Status') }}</label>
                         <select name="status"

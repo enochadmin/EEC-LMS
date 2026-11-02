@@ -6,7 +6,7 @@
     }
 @endphp
 
-<aside x-data="{ 
+<aside id="app-sidebar" x-data="{
         open: true,
         init() {
           // Sync with global sidebar store
@@ -95,14 +95,15 @@
                 Knowledge Files
             </a>
 
-            @can('view certificates')
+            @canany(['view certificates', 'issue certificates'])
             <!-- Certificates -->
-            <a href="{{ route('certificates.index') }}" class="flex items-center px-4 py-3 text-gray-300 rounded-lg hover:bg-gray-800 transition-colors {{ request()->routeIs('certificates.*') ? 'bg-gray-800 text-white' : '' }}">
+            <a href="{{ auth()->user()->can('issue certificates') ? route('admin.certificates.index') : route('certificates.index') }}" class="flex items-center px-4 py-3 text-gray-300 rounded-lg hover:bg-gray-800 transition-colors {{ request()->routeIs('certificates.*') || request()->routeIs('admin.certificates.*') ? 'bg-gray-800 text-white' : '' }}">
                 <svg class="w-5 h-5 mr-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4M7.835 4.697a3.42 3.42 0 001.946-.806 3.42 3.42 0 014.438 0 3.42 3.42 0 001.946.806 3.42 3.42 0 013.138 3.138 3.42 3.42 0 00.806 1.946 3.42 3.42 0 010 4.438 3.42 3.42 0 00-.806 1.946 3.42 3.42 0 01-3.138 3.138 3.42 3.42 0 00-1.946.806 3.42 3.42 0 01-4.438 0 3.42 3.42 0 00-1.946-.806 3.42 3.42 0 01-3.138-3.138 3.42 3.42 0 00-.806-1.946 3.42 3.42 0 010-4.438 3.42 3.42 0 00.806-1.946 3.42 3.42 0 013.138-3.138z"></path>
                 </svg>
                 Certificates
             </a>
+            @endcanany
             @can('assign modules')
             <a href="{{ route('modules.index') }}?assignments=1" class="flex items-center px-4 py-3 text-gray-300 rounded-lg hover:bg-gray-800 transition-colors">
                 <svg class="w-5 h-5 mr-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -110,7 +111,6 @@
                 </svg>
                 Assign Modules
             </a>
-            @endcan
             @endcan
 
             <!-- Management (collapsible): Users / Modules / Categories -->
@@ -190,6 +190,12 @@
                 </svg>
                 My Progress
             </a>
+            <a href="{{ route('profile.history') }}" class="flex items-center px-4 py-3 text-gray-300 rounded-lg hover:bg-gray-800 transition-colors {{ request()->routeIs('profile.history') ? 'bg-gray-800 text-white' : '' }}">
+                <svg class="w-5 h-5 mr-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"></path>
+                </svg>
+                Learning History
+            </a>
             @endif
 
             @canany(['assign modules','issue certificates','manage users'])
@@ -216,12 +222,26 @@
                     </svg>
                 </button>
                 <div x-show="openApprovals" x-collapse class="mt-2 space-y-1 px-2">
+                    @if(auth()->user()->hasRole('admin') || auth()->user()->can('approve enrollments'))
+                    @php
+                        $pendingEnrollmentRequests = \App\Models\EnrollmentRequest::where('status', 'pending')
+                            ->when(!auth()->user()->hasRole('admin'), function ($query) {
+                                $query->whereHas('module', function ($moduleQuery) {
+                                    $moduleQuery->where('created_by', auth()->id())
+                                        ->orWhereHas('advisors', fn ($advisorQuery) => $advisorQuery->where('users.id', auth()->id()));
+                                });
+                            })->count();
+                    @endphp
                     <a href="{{ route('enrollment-approvals.index') }}" class="flex items-center px-4 py-2 text-sm text-gray-300 rounded-md hover:bg-gray-800 {{ request()->routeIs('enrollment-approvals.*') ? 'bg-gray-800 text-white' : '' }}">
                         <svg class="w-4 h-4 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 3h18M8 7h8m-9 4h10m-11 4h12"></path>
                         </svg>
                         Enrollment Approvals
+                        @if($pendingEnrollmentRequests > 0)
+                            <span class="ml-auto inline-flex items-center justify-center px-2 py-0.5 text-xs font-bold rounded-full bg-amber-500 text-gray-900">{{ $pendingEnrollmentRequests }}</span>
+                        @endif
                     </a>
+                    @endif
                     <a href="{{ route('module-approvals.index') }}" class="flex items-center px-4 py-2 text-sm text-gray-300 rounded-md hover:bg-gray-800 {{ request()->routeIs('module-approvals.*') ? 'bg-gray-800 text-white' : '' }}">
                         <svg class="w-4 h-4 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"></path>

@@ -60,6 +60,9 @@ class User extends Authenticatable
     }
 
     public function assignedModules(){ return $this->hasMany(AssignedModule::class); }
+    public function assignmentSubmissions(){ return $this->hasMany(AssignmentSubmission::class, 'learner_id'); }
+    public function peerReviews(){ return $this->hasMany(PeerReview::class, 'reviewer_id'); }
+    public function assignmentDiscussions(){ return $this->hasMany(AssignmentDiscussion::class, 'created_by'); }
     public function department(){ return $this->belongsTo(Department::class); }
     public function manager(){ return $this->belongsTo(User::class, 'manager_id'); }
     public function directReports(){ return $this->hasMany(User::class, 'manager_id'); }

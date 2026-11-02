@@ -17,11 +17,13 @@ class Certificate extends Model
         'file_path',
         'issued_at',
         'valid_until',
+        'cycle_number',
     ];
 
     protected $casts = [
         'issued_at' => 'date',
         'valid_until' => 'date',
+        'cycle_number' => 'integer',
     ];
 
     public function module()

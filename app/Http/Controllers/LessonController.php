@@ -4,8 +4,10 @@ namespace App\Http\Controllers;
 
 use App\Models\Lesson;
 use App\Models\LessonCompletion;
+use App\Models\MediaItem;
 use App\Models\TrainingModule;
 use Illuminate\Http\Request;
+use App\Services\MediaService;
 use Illuminate\Support\Facades\Storage;
 
 class LessonController extends Controller
@@ -50,6 +52,10 @@ class LessonController extends Controller
                 return redirect()->route('modules.show', $module)
                     ->with('error', 'You are not enrolled in this module or your enrollment is pending approval.');
             }
+
+            if ($module->course_type === 'sequential' && ! $this->lessonIsUnlocked($module, $lesson, $user->id)) {
+                return redirect()->route('modules.show', $module)->with('error', 'Complete and receive approval for the previous lesson first.');
+            }
         }
 
         $completion = LessonCompletion::where('user_id', $user->id)
@@ -81,6 +87,8 @@ class LessonController extends Controller
     {
         $user = auth()->user();
 
+        abort_unless($user->hasRole('learner') && ! $user->hasRole('admin'), 403, 'Only learners can submit lesson completion.');
+
         // ensure lesson belongs to module
         abort_if($lesson->training_module_id !== $module->id, 404);
 
@@ -92,6 +100,14 @@ class LessonController extends Controller
 
         if (!$assignment) {
             return redirect()->back()->with('error', 'You are not enrolled in this module.');
+        }
+
+        if ($module->course_type === 'sequential' && ! $this->lessonIsUnlocked($module, $lesson, $user->id)) {
+            abort(403, 'Complete and receive approval for the previous lesson first.');
+        }
+
+        if ($lesson->quizzes()->whereDoesntHave('attempts', fn ($q) => $q->where('user_id', $user->id)->where('status', 'passed'))->exists()) {
+            return redirect()->route('modules.lessons.show', [$module, $lesson])->with('error', 'Pass this lesson’s quiz before submitting the lesson for approval.');
         }
 
         $completion = LessonCompletion::firstOrNew([
@@ -122,10 +138,10 @@ class LessonController extends Controller
             $completion->reviewed_at = null;
             $completion->save();
 
-            $reviewer = $assignment->assigner ?? $module->creator;
+            $reviewer = app(\App\Services\WorkflowNotificationService::class)->primaryCourseReviewer($assignment);
 
             if ($reviewer) {
-                $reviewer->notify(new \App\Notifications\WorkflowNotification(
+                app(\App\Services\WorkflowNotificationService::class)->send($reviewer, new \App\Notifications\WorkflowNotification(
                     type: 'lesson_submitted',
                     message: "{$user->name} submitted the lesson '{$lesson->title}' for review.",
                     url: route('lesson-approvals.index'),
@@ -151,6 +167,18 @@ class LessonController extends Controller
             ->with('status', 'Lesson submitted. Waiting for your instructor to review it.');
     }
 
+    private function lessonIsUnlocked(TrainingModule $module, Lesson $lesson, int $userId): bool
+    {
+        $lessons = $module->lessons()->get();
+        foreach ($lessons as $candidate) {
+            if ($candidate->id === $lesson->id) return true;
+            $approved = LessonCompletion::where('user_id', $userId)->where('lesson_id', $candidate->id)->where('status', 'approved')->exists();
+            $quizzesPassed = !$candidate->quizzes()->exists() || !$candidate->quizzes()->whereDoesntHave('attempts', fn ($q) => $q->where('user_id', $userId)->where('status', 'passed'))->exists();
+            if (!$approved || !$quizzesPassed) return false;
+        }
+        return false;
+    }
+
     public function create(Request $request)
     {
         $modules = TrainingModule::orderBy('title')->pluck('title', 'id');
@@ -167,8 +195,11 @@ class LessonController extends Controller
             'training_module_id' => ['required', 'exists:training_modules,id'],
             'title' => ['required', 'string', 'max:255'],
             'content' => ['nullable', 'string'],
-            'video_file' => ['nullable', 'file', 'mimes:mp4,avi,mov,wmv', 'max:30720'], // 30MB — must stay under PHP's upload_max_filesize (40M)
-            'pdf_file' => ['nullable', 'file', 'mimes:pdf', 'max:10240'], // 10MB max
+            // A lesson can hold as many handouts and videos as it needs.
+            'pdf_files' => ['nullable', 'array', 'max:20'],
+            'pdf_files.*' => ['file', 'mimes:pdf', 'max:10240'], // 10MB each
+            'video_files' => ['nullable', 'array', 'max:10'],
+            'video_files.*' => ['file', 'mimes:mp4,avi,mov,wmv,webm', 'max:30720'], // 30MB each — under upload_max_filesize (40M)
             'youtube_link' => ['nullable', 'url', 'max:255'],
             'youtube_links' => ['nullable', 'array'],
             'youtube_links.*' => ['nullable', 'url', 'max:255'],
@@ -176,16 +207,6 @@ class LessonController extends Controller
             'order' => ['nullable', 'integer', 'min:0'],
             'estimated_minutes' => ['nullable', 'integer', 'min:1'],
         ]);
-
-        // Handle video file upload (MP4)
-        if ($request->hasFile('video_file')) {
-            $data['video_path'] = $request->file('video_file')->store('lessons/videos', 'public');
-        }
-
-        // Handle PDF file upload
-        if ($request->hasFile('pdf_file')) {
-            $data['pdf_file_path'] = $request->file('pdf_file')->store('lessons/pdfs', 'public');
-        }
 
         // Handle YouTube links (single and multiple)
         $links = [];
@@ -200,7 +221,12 @@ class LessonController extends Controller
         $data['youtube_link'] = $links[0] ?? null; // keep first for backward compatibility
         $data['youtube_links'] = !empty($links) ? json_encode($links) : null;
 
+        // Uploads live in media_items, never on the lesson row.
+        unset($data['pdf_files'], $data['video_files']);
+
         $lesson = Lesson::create($data);
+
+        $this->storeUploads($lesson, $request);
 
         // Tasks changed: refresh totals for everyone enrolled.
         app(\App\Services\ProgressService::class)->recalculateForModule($lesson->training_module_id);
@@ -223,45 +249,21 @@ class LessonController extends Controller
             'training_module_id' => ['required', 'exists:training_modules,id'],
             'title' => ['required', 'string', 'max:255'],
             'content' => ['nullable', 'string'],
-            'video_file' => ['nullable', 'file', 'mimes:mp4,avi,mov,wmv', 'max:51200'],
-            'pdf_file' => ['nullable', 'file', 'mimes:pdf', 'max:10240'],
+            'pdf_files' => ['nullable', 'array', 'max:20'],
+            'pdf_files.*' => ['file', 'mimes:pdf', 'max:10240'],
+            'video_files' => ['nullable', 'array', 'max:10'],
+            'video_files.*' => ['file', 'mimes:mp4,avi,mov,wmv,webm', 'max:30720'],
             'youtube_link' => ['nullable', 'url', 'max:255'],
             'youtube_links' => ['nullable', 'array'],
             'youtube_links.*' => ['nullable', 'url', 'max:255'],
             'attachment_path' => ['nullable', 'string', 'max:255'],
             'order' => ['nullable', 'integer', 'min:0'],
             'estimated_minutes' => ['nullable', 'integer', 'min:1'],
-            'remove_video' => ['nullable', 'boolean'],
-            'remove_pdf' => ['nullable', 'boolean'],
+            'remove_media' => ['nullable', 'array'],
+            'remove_media.*' => ['integer'],
+            'media_titles' => ['nullable', 'array'],
+            'media_titles.*' => ['nullable', 'string', 'max:255'],
         ]);
-
-        // Handle video file upload (MP4)
-        if ($request->hasFile('video_file')) {
-            // Delete old video if exists
-            if ($lesson->video_path && Storage::disk('public')->exists($lesson->video_path)) {
-                Storage::disk('public')->delete($lesson->video_path);
-            }
-            $data['video_path'] = $request->file('video_file')->store('lessons/videos', 'public');
-        } elseif ($request->boolean('remove_video')) {
-            if ($lesson->video_path && Storage::disk('public')->exists($lesson->video_path)) {
-                Storage::disk('public')->delete($lesson->video_path);
-            }
-            $data['video_path'] = null;
-        }
-
-        // Handle PDF file upload
-        if ($request->hasFile('pdf_file')) {
-            // Delete old PDF if exists
-            if ($lesson->pdf_file_path && Storage::disk('public')->exists($lesson->pdf_file_path)) {
-                Storage::disk('public')->delete($lesson->pdf_file_path);
-            }
-            $data['pdf_file_path'] = $request->file('pdf_file')->store('lessons/pdfs', 'public');
-        } elseif ($request->boolean('remove_pdf')) {
-            if ($lesson->pdf_file_path && Storage::disk('public')->exists($lesson->pdf_file_path)) {
-                Storage::disk('public')->delete($lesson->pdf_file_path);
-            }
-            $data['pdf_file_path'] = null;
-        }
 
         // Handle YouTube links (single and multiple)
         $links = [];
@@ -281,17 +283,36 @@ class LessonController extends Controller
             $data['youtube_links'] = !empty($links) ? json_encode($links) : null;
         }
 
+        unset($data['pdf_files'], $data['video_files'], $data['remove_media'], $data['media_titles']);
+
         $lesson->update($data);
+
+        // Files ticked for deletion first, then renames, then anything added.
+        app(MediaService::class)->removeByIds($lesson, $request->input('remove_media', []));
+        app(MediaService::class)->updateTitles($lesson, $request->input('media_titles', []));
+        $this->storeUploads($lesson, $request);
 
         return redirect()
             ->route('modules.show', $lesson->module)
             ->with('status', 'Lesson updated.');
     }
 
+    /**
+     * Save the PDFs and videos picked in the lesson form as media rows, so a
+     * lesson can hold several handouts and several videos at once.
+     */
+    private function storeUploads(Lesson $lesson, Request $request): void
+    {
+        $media = app(MediaService::class);
+
+        $media->storeFiles($lesson, $request->file('pdf_files', []), MediaItem::KIND_DOCUMENT, 'lessons/pdfs');
+        $media->storeFiles($lesson, $request->file('video_files', []), MediaItem::KIND_VIDEO, 'lessons/videos');
+    }
+
     public function destroy(Lesson $lesson)
     {
         $module = $lesson->module;
-        
+
         // Delete associated files
         if ($lesson->video_path && Storage::disk('public')->exists($lesson->video_path)) {
             Storage::disk('public')->delete($lesson->video_path);
@@ -299,7 +320,10 @@ class LessonController extends Controller
         if ($lesson->pdf_file_path && Storage::disk('public')->exists($lesson->pdf_file_path)) {
             Storage::disk('public')->delete($lesson->pdf_file_path);
         }
-        
+
+        // Every stored video and document goes with the lesson.
+        app(MediaService::class)->deleteAll($lesson);
+
         $lesson->delete();
 
         // A task was removed: shrink the totals for enrolled learners.

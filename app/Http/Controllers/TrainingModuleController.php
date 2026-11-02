@@ -4,8 +4,11 @@ namespace App\Http\Controllers;
 
 use App\Models\Category;
 use App\Models\Department;
+use App\Models\MediaItem;
 use App\Models\TrainingModule;
 use App\Models\User;
+use App\Services\MediaService;
+use App\Services\PrerequisiteService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Validation\Rule;
@@ -66,7 +69,11 @@ class TrainingModuleController extends Controller
         $departments = Department::orderBy('name')->get();
         $advisorOptions = User::whereHas('roles', fn ($q) => $q->whereIn('name', ['instructor', 'instructor_manager']))->orderBy('name')->get(['id', 'name']);
 
-        return view('modules.create', compact('categories', 'departments', 'advisorOptions'));
+        // A new course has no dependents yet, so every existing course is a
+        // valid prerequisite candidate.
+        $prerequisiteOptions = TrainingModule::orderBy('title')->get(['id', 'title', 'status']);
+
+        return view('modules.create', compact('categories', 'departments', 'advisorOptions', 'prerequisiteOptions'));
     }
 
     public function store(Request $request)
@@ -77,35 +84,41 @@ class TrainingModuleController extends Controller
             'department_id' => ['nullable', 'exists:departments,id'],
             'advisors' => ['nullable', 'array'],
             'advisors.*' => ['integer', 'exists:users,id'],
+            'prerequisites' => ['nullable', 'array'],
+            'prerequisites.*' => ['integer', 'exists:training_modules,id'],
             'description' => ['nullable', 'string'],
             'duration_minutes' => ['nullable', 'integer', 'min:1'],
             'status' => ['nullable', Rule::in(['draft', 'published', 'archived'])],
-            'pdf_file' => ['nullable', 'file', 'mimes:pdf', 'max:10240'], // 10MB max
-            'video_file' => ['nullable', 'file', 'mimes:mp4,avi,mov,wmv', 'max:51200'], // 50MB max
+            'course_type' => ['required', Rule::in(['sequential', 'free'])],
+            'assignment_submission_required' => ['nullable', 'boolean'],
+            'peer_feedback_required' => ['nullable', 'boolean'],
+            // A module can carry as many handouts and intro videos as it needs.
+            'pdf_files' => ['nullable', 'array', 'max:20'],
+            'pdf_files.*' => ['file', 'mimes:pdf', 'max:10240'], // 10MB each
+            'video_files' => ['nullable', 'array', 'max:10'],
+            'video_files.*' => ['file', 'mimes:mp4,avi,mov,wmv,webm', 'max:30720'], // 30MB each
             'youtube_link' => ['nullable', 'url', 'max:255'],
         ]);
 
         $data['created_by'] = $request->user()->id;
         $data['status'] = $data['status'] ?? 'draft';
-
-        // Handle PDF file upload
-        if ($request->hasFile('pdf_file')) {
-            $data['pdf_file_path'] = $request->file('pdf_file')->store('modules/pdfs', 'public');
-        }
-
-        // Handle video file upload
-        if ($request->hasFile('video_file')) {
-            $data['video_file_path'] = $request->file('video_file')->store('modules/videos', 'public');
-        }
+        $data['assignment_submission_required'] = $request->boolean('assignment_submission_required');
+        $data['peer_feedback_required'] = $request->boolean('peer_feedback_required');
 
         // Handle YouTube link
         if ($request->filled('youtube_link')) {
-            $data['youtube_link'] = $this->extractYouTubeId($request->youtube_link) 
-                ? $request->youtube_link 
+            $data['youtube_link'] = $this->extractYouTubeId($request->youtube_link)
+                ? $request->youtube_link
                 : null;
         }
 
+        // Uploads live in media_items, never on the module row.
+        unset($data['pdf_files'], $data['video_files'], $data['prerequisites']);
+
         $module = TrainingModule::create($data);
+
+        $this->storeUploads($module, $request);
+
         // Advisors are the people a learner can ask for help on this course.
         if ($request->has('advisors')) {
             $module->advisors()->syncWithPivotValues(
@@ -114,6 +127,11 @@ class TrainingModuleController extends Controller
             );
         }
 
+        // Prerequisites decide who is allowed to enrol in this course.
+        $module->prerequisites()->sync(
+            collect($request->input('prerequisites', []))->map(fn ($id) => (int) $id)->unique()->all()
+        );
+
         return redirect()
             ->route('modules.show', $module)
             ->with('status', 'Training module created successfully.');
@@ -121,14 +139,9 @@ class TrainingModuleController extends Controller
 
     public function show(TrainingModule $module)
     {
-        $module->load(['lessons', 'quizzes.questions', 'category', 'department', 'advisors', 'assignments.user']);
+        $module->load(['lessons', 'quizzes.questions', 'category', 'department', 'advisors', 'assignments.user', 'media', 'prerequisites']);
 
         $user = auth()->user();
-
-        // Only learners can be enrolled. Admins and instructors are excluded.
-        $assignableUsers = $user->can('assign modules')
-            ? User::role('learner')->orderBy('name')->get(['id', 'name'])
-            : collect();
 
         // Learners need the module's own material (intro video, PDF, description)
         // plus the review state of every lesson, so the page is the single place
@@ -146,12 +159,22 @@ class TrainingModuleController extends Controller
             ? app(\App\Services\ProgressService::class)->summary($user->id, $module->id)
             : null;
 
+        // Prerequisite state decides whether the learner can enrol at all.
+        $prerequisiteState = null;
+        $missingPrerequisites = collect();
+
+        if ($user->hasRole('learner')) {
+            $prerequisiteState = app(PrerequisiteService::class)->stateFor($user, [$module])[$module->id] ?? null;
+            $missingPrerequisites = $prerequisiteState['missing'] ?? collect();
+        }
+
         return view('modules.show', [
             'module' => $module,
-            'assignableUsers' => $assignableUsers,
             'isEnrolled' => $isEnrolled,
             'lessonCompletions' => $lessonCompletions,
             'progress' => $progress,
+            'prerequisiteState' => $prerequisiteState,
+            'missingPrerequisites' => $missingPrerequisites,
         ]);
     }
 
@@ -162,7 +185,20 @@ class TrainingModuleController extends Controller
         $advisorOptions = User::whereHas('roles', fn ($q) => $q->whereIn('name', ['instructor', 'instructor_manager']))->orderBy('name')->get(['id', 'name']);
         $selectedAdvisors = $module->advisors()->pluck('users.id')->all();
 
-        return view('modules.edit', compact('module', 'categories', 'departments', 'advisorOptions', 'selectedAdvisors'));
+        // Courses that already depend on this one are excluded, so a
+        // prerequisite chain can never loop back on itself.
+        $prerequisiteOptions = app(PrerequisiteService::class)->selectableModules($module);
+        $selectedPrerequisites = $module->prerequisites()->pluck('training_modules.id')->all();
+
+        return view('modules.edit', compact(
+            'module',
+            'categories',
+            'departments',
+            'advisorOptions',
+            'selectedAdvisors',
+            'prerequisiteOptions',
+            'selectedPrerequisites'
+        ));
     }
 
     public function update(Request $request, TrainingModule $module)
@@ -176,51 +212,54 @@ class TrainingModuleController extends Controller
             'description' => ['nullable', 'string'],
             'duration_minutes' => ['nullable', 'integer', 'min:1'],
             'status' => ['required', Rule::in(['draft', 'published', 'archived'])],
-            'pdf_file' => ['nullable', 'file', 'mimes:pdf', 'max:10240'],
-            'video_file' => ['nullable', 'file', 'mimes:mp4,avi,mov,wmv', 'max:51200'],
+            'course_type' => ['required', Rule::in(['sequential', 'free'])],
+            'assignment_submission_required' => ['nullable', 'boolean'],
+            'peer_feedback_required' => ['nullable', 'boolean'],
+            'prerequisites' => ['nullable', 'array'],
+            'prerequisites.*' => ['integer', 'exists:training_modules,id'],
+            'pdf_files' => ['nullable', 'array', 'max:20'],
+            'pdf_files.*' => ['file', 'mimes:pdf', 'max:10240'],
+            'video_files' => ['nullable', 'array', 'max:10'],
+            'video_files.*' => ['file', 'mimes:mp4,avi,mov,wmv,webm', 'max:30720'],
             'youtube_link' => ['nullable', 'url', 'max:255'],
-            'remove_pdf' => ['nullable', 'boolean'],
-            'remove_video' => ['nullable', 'boolean'],
+            'remove_media' => ['nullable', 'array'],
+            'remove_media.*' => ['integer'],
+            'media_titles' => ['nullable', 'array'],
+            'media_titles.*' => ['nullable', 'string', 'max:255'],
         ]);
 
-        // Handle PDF file upload
-        if ($request->hasFile('pdf_file')) {
-            // Delete old PDF if exists
-            if ($module->pdf_file_path && Storage::disk('public')->exists($module->pdf_file_path)) {
-                Storage::disk('public')->delete($module->pdf_file_path);
-            }
-            $data['pdf_file_path'] = $request->file('pdf_file')->store('modules/pdfs', 'public');
-        } elseif ($request->boolean('remove_pdf')) {
-            if ($module->pdf_file_path && Storage::disk('public')->exists($module->pdf_file_path)) {
-                Storage::disk('public')->delete($module->pdf_file_path);
-            }
-            $data['pdf_file_path'] = null;
-        }
+        // A course may not require itself, directly or through a chain —
+        // otherwise neither course could ever be started.
+        $invalidPrerequisites = app(PrerequisiteService::class)
+            ->invalidPrerequisiteIds($module, $request->input('prerequisites', []));
 
-        // Handle video file upload
-        if ($request->hasFile('video_file')) {
-            // Delete old video if exists
-            if ($module->video_file_path && Storage::disk('public')->exists($module->video_file_path)) {
-                Storage::disk('public')->delete($module->video_file_path);
-            }
-            $data['video_file_path'] = $request->file('video_file')->store('modules/videos', 'public');
-        } elseif ($request->boolean('remove_video')) {
-            if ($module->video_file_path && Storage::disk('public')->exists($module->video_file_path)) {
-                Storage::disk('public')->delete($module->video_file_path);
-            }
-            $data['video_file_path'] = null;
+        if ($invalidPrerequisites !== []) {
+            return redirect()
+                ->back()
+                ->withInput()
+                ->with('error', 'A course cannot require itself, directly or through another course. Please choose different prerequisites.');
         }
 
         // Handle YouTube link
         if ($request->filled('youtube_link')) {
-            $data['youtube_link'] = $this->extractYouTubeId($request->youtube_link) 
-                ? $request->youtube_link 
+            $data['youtube_link'] = $this->extractYouTubeId($request->youtube_link)
+                ? $request->youtube_link
                 : null;
         } elseif ($request->has('youtube_link') && empty($request->youtube_link)) {
             $data['youtube_link'] = null;
         }
 
+        unset($data['pdf_files'], $data['video_files'], $data['remove_media'], $data['media_titles'], $data['prerequisites']);
+        $data['assignment_submission_required'] = $request->boolean('assignment_submission_required');
+        $data['peer_feedback_required'] = $request->boolean('peer_feedback_required');
+
         $module->update($data);
+
+        // Files ticked for deletion first, then renames, then anything added.
+        app(MediaService::class)->removeByIds($module, $request->input('remove_media', []));
+        app(MediaService::class)->updateTitles($module, $request->input('media_titles', []));
+        $this->storeUploads($module, $request);
+
         // Advisors are the people a learner can ask for help on this course.
         if ($request->has('advisors')) {
             $module->advisors()->syncWithPivotValues(
@@ -229,13 +268,33 @@ class TrainingModuleController extends Controller
             );
         }
 
+        // Prerequisites decide who is allowed to enrol in this course.
+        $module->prerequisites()->sync(
+            collect($request->input('prerequisites', []))->map(fn ($id) => (int) $id)->unique()->all()
+        );
+
         return redirect()
             ->route('modules.show', $module)
             ->with('status', 'Training module updated.');
     }
 
+    /**
+     * Save the PDFs and videos picked in the module form as media rows, so a
+     * course can hold several handouts and several intro videos at once.
+     */
+    private function storeUploads(TrainingModule $module, Request $request): void
+    {
+        $media = app(MediaService::class);
+
+        $media->storeFiles($module, $request->file('pdf_files', []), MediaItem::KIND_DOCUMENT, 'modules/pdfs');
+        $media->storeFiles($module, $request->file('video_files', []), MediaItem::KIND_VIDEO, 'modules/videos');
+    }
+
     public function destroy(TrainingModule $module)
     {
+        // Every stored video and document goes with the module.
+        app(MediaService::class)->deleteAll($module);
+
         $module->delete();
 
         return redirect()

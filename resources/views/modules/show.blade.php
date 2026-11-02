@@ -74,80 +74,42 @@
 
             <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
                 <div class="lg:col-span-2 space-y-6">
-                    <!-- Module introduction: video, document and written overview -->
-                    <div class="bg-white shadow-sm sm:rounded-lg p-6 space-y-6">
-                        @if ($module->youtube_link || $module->video_file_path)
+                        <!-- Module introduction: videos, documents and written overview -->
+                        @if ($module->youtube_link)
                             <div>
-                                <h3 class="text-lg font-semibold text-gray-900 mb-2">{{ __('Introduction Video') }}</h3>
-                                @if ($module->youtube_link)
-                                    @php
-                                        preg_match('/(?:youtube\.com\/(?:[^\/]+\/.+\/|(?:v|e(?:mbed)?)\/|.*[?&]v=)|youtu\.be\/)([^"&?\/\s]{11})/', $module->youtube_link, $matches);
-                                        $youtubeId = $matches[1] ?? null;
-                                    @endphp
-                                    <div class="w-full aspect-video rounded-md overflow-hidden bg-black">
-                                        @if ($youtubeId)
-                                            <iframe src="https://www.youtube.com/embed/{{ $youtubeId }}"
-                                                class="w-full h-full"
-                                                frameborder="0"
-                                                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-                                                allowfullscreen>
-                                            </iframe>
-                                        @else
-                                            <div class="p-4">
-                                                <a href="{{ $module->youtube_link }}" target="_blank" class="text-indigo-600 hover:underline">
-                                                    {{ __('Open intro video') }}
-                                                </a>
-                                            </div>
-                                        @endif
-                                    </div>
-                                @else
-                                    <video controls preload="metadata" class="w-full rounded-md bg-black" style="max-height: 500px;">
-                                        <source src="{{ Storage::url($module->video_file_path) }}" type="video/mp4">
-                                        {{ __('Your browser does not support the video tag.') }}
-                                    </video>
-                                @endif
-                            </div>
-                        @endif
-
-                        @if ($module->pdf_file_path)
-                            <div>
-                                <h3 class="text-lg font-semibold text-gray-900 mb-2">{{ __('Module Document') }}</h3>
-                                <div class="border border-gray-200 rounded-md p-4 bg-gray-50">
-                                    <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-                                        <div class="flex items-center space-x-3">
-                                            <svg class="h-8 w-8 text-red-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7 21h10a2 2 0 002-2V9.414a1 1 0 00-.293-.707l-5.414-5.414A1 1 0 0012.586 3H7a2 2 0 00-2 2v14a2 2 0 002 2z"></path>
-                                            </svg>
-                                            <div>
-                                                <p class="text-sm font-medium text-gray-900">{{ __('Module PDF') }}</p>
-                                                <p class="text-xs text-gray-500">{{ __('Read it online or download a copy') }}</p>
-                                            </div>
-                                        </div>
-                                        <div class="flex items-center gap-2">
-                                            <a href="{{ Storage::url($module->pdf_file_path) }}" target="_blank"
-                                                class="inline-flex items-center px-4 py-2 bg-indigo-600 text-white text-sm font-medium rounded-md hover:bg-indigo-500">
-                                                {{ __('View PDF') }}
-                                            </a>
-                                            <a href="{{ Storage::url($module->pdf_file_path) }}" download
-                                                class="inline-flex items-center px-4 py-2 bg-white border border-gray-300 text-gray-700 text-sm font-medium rounded-md hover:bg-gray-50">
-                                                {{ __('Download') }}
-                                            </a>
-                                        </div>
-                                    </div>
-
-                                    <details class="mt-4">
-                                        <summary class="cursor-pointer text-sm text-indigo-600 hover:text-indigo-800">
-                                            {{ __('Preview the document here') }}
-                                        </summary>
-                                        <iframe src="{{ Storage::url($module->pdf_file_path) }}"
-                                            class="mt-3 w-full h-[560px] rounded-md border border-gray-200 bg-white"
-                                            title="{{ __('Module PDF') }}">
+                                <h3 class="text-lg font-semibold text-gray-900 mb-2">{{ __('Introduction video') }}</h3>
+                                @php
+                                    preg_match('/(?:youtube\.com\/(?:[^\/]+\/.+\/|(?:v|e(?:mbed)?)\/|.*[?&]v=)|youtu\.be\/)([^"&?\/\s]{11})/', $module->youtube_link, $matches);
+                                    $youtubeId = $matches[1] ?? null;
+                                @endphp
+                                <div class="w-full aspect-video rounded-md overflow-hidden bg-black">
+                                    @if ($youtubeId)
+                                        <iframe src="https://www.youtube.com/embed/{{ $youtubeId }}"
+                                            class="w-full h-full"
+                                            frameborder="0"
+                                            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                                            allowfullscreen>
                                         </iframe>
-                                    </details>
+                                    @else
+                                        <div class="p-4">
+                                            <a href="{{ $module->youtube_link }}" target="_blank" class="text-indigo-600 hover:underline">
+                                                {{ __('Open intro video') }}
+                                            </a>
+                                        </div>
+                                    @endif
                                 </div>
                             </div>
                         @endif
 
+                        {{-- Several uploaded videos: the first one plays, then the player
+                             offers "Watch the next video" until the list is done. --}}
+                        @if ($module->hasVideos())
+                            <x-video-playlist :videos="$module->videos()" :title="__('Module videos')" />
+                        @endif
+
+                        @if ($module->hasDocuments())
+                            <x-document-list :documents="$module->documents()" :title="__('Module documents')" />
+                        @endif
                         <div>
                             <h3 class="text-lg font-semibold text-gray-900 mb-2">{{ __('Overview') }}</h3>
                             <p class="text-gray-700 whitespace-pre-line">{{ $module->description ?? __('No description yet.') }}</p>
@@ -168,12 +130,17 @@
                             @forelse ($module->lessons as $lesson)
                                 @php
                                     $completionStatus = $lessonCompletions[$lesson->id]->status ?? null;
+                                    $previousLessons = $module->lessons->takeWhile(fn ($item) => $item->id !== $lesson->id);
+                                    $lessonUnlocked = $module->course_type !== 'sequential' || $previousLessons->every(function ($previous) use ($lessonCompletions) {
+                                        return ($lessonCompletions[$previous->id]->status ?? null) === 'approved'
+                                            && $previous->quizzes->every(fn ($quiz) => $quiz->attempts->contains(fn ($attempt) => $attempt->user_id === auth()->id() && $attempt->status === 'passed'));
+                                    });
                                 @endphp
                                 <div class="border border-gray-200 rounded-md p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
                                     <div>
                                         <h4 class="font-medium text-gray-900">
-                                            <a href="{{ route('modules.lessons.show', [$module, $lesson]) }}"
-                                                class="hover:underline">
+                                            <a @if($lessonUnlocked) href="{{ route('modules.lessons.show', [$module, $lesson]) }}" @endif
+                                                class="{{ $lessonUnlocked ? 'hover:underline' : 'text-gray-400 cursor-not-allowed' }}">
                                                 {{ $lesson->title }}
                                             </a>
                                         </h4>
@@ -195,10 +162,11 @@
                                         @endif
                                     </div>
                                     <div class="flex items-center gap-3 text-sm">
-                                        <a href="{{ route('modules.lessons.show', [$module, $lesson]) }}"
-                                            class="text-indigo-600 hover:underline">
-                                            {{ $completionStatus === 'approved' ? __('Review') : ($completionStatus === 'pending' ? __('View status') : __('Open lesson')) }}
-                                        </a>
+                                        @if($lessonUnlocked)
+                                            <a href="{{ route('modules.lessons.show', [$module, $lesson]) }}" class="text-indigo-600 hover:underline">{{ $completionStatus === 'approved' ? __('Review') : ($completionStatus === 'pending' ? __('View status') : __('Open lesson')) }}</a>
+                                        @else
+                                            <span class="text-gray-400">{{ __('Locked') }}</span>
+                                        @endif
                                         @can('manage lessons')
                                             <a href="{{ route('lessons.edit', $lesson) }}"
                                                 class="text-gray-600 hover:underline">
@@ -231,18 +199,23 @@
                         </div>
                         <div class="space-y-3">
                             @forelse ($module->quizzes as $quiz)
+                                @php
+                                    $finalQuizUnlocked = $module->course_type !== 'sequential' || $quiz->lesson_id || $module->lessons->every(fn ($lesson) => ($lessonCompletions[$lesson->id]->status ?? null) === 'approved' && $lesson->quizzes->every(fn ($lessonQuiz) => $lessonQuiz->attempts->contains(fn ($attempt) => $attempt->user_id === auth()->id() && $attempt->status === 'passed')));
+                                @endphp
                                 <div class="border border-gray-200 rounded-md p-4 flex items-center justify-between">
                                     <div>
                                         <h4 class="font-medium text-gray-900">{{ $quiz->title }}</h4>
                                         <p class="text-xs text-gray-500">
                                             {{ __('Passing Score: :score%', ['score' => $quiz->passing_score]) }}
+                                            @if($quiz->lesson) &bull; {{ $quiz->lesson->title }} @endif
                                         </p>
                                     </div>
                                     <div class="flex items-center gap-3 text-sm">
-                                        <a href="{{ route('quizzes.take', $quiz) }}"
-                                            class="text-indigo-600 hover:underline">
-                                            {{ __('Take Quiz') }}
-                                        </a>
+                                        @if($finalQuizUnlocked)
+                                            <a href="{{ route('quizzes.take', $quiz) }}" class="text-indigo-600 hover:underline">{{ __('Take Quiz') }}</a>
+                                        @else
+                                            <span class="text-gray-400">{{ __('Locked') }}</span>
+                                        @endif
                                         @can('manage quizzes')
                                             <a href="{{ route('quizzes.edit', $quiz) }}"
                                                 class="text-gray-600 hover:underline">
@@ -259,6 +232,13 @@
                 </div>
 
                 <div class="space-y-6">
+                    @if(auth()->user()->can('assign modules') || ($isEnrolled && ($module->assignment_submission_required || $module->peer_feedback_required)))
+                        <div class="rounded-lg bg-white p-5 shadow-sm">
+                            <h3 class="font-semibold text-gray-900">{{ __('Assignments and peer feedback') }}</h3>
+                            <p class="mt-1 text-sm text-gray-500">{{ __('Submit coursework, review classmates, and discuss assignments.') }}</p>
+                            <a href="{{ route('coursework.index', $module) }}" class="mt-3 inline-block text-sm font-medium text-indigo-600 hover:underline">{{ auth()->user()->can('assign modules') ? __('Manage course assignments') : __('View assignments') }} &rarr;</a>
+                        </div>
+                    @endif
                     @role('learner')
                         @php
                             $approval = \App\Models\ModuleCompletionApproval::where('training_module_id', $module->id)
@@ -269,18 +249,75 @@
                                 return ($lessonCompletions[$lesson->id]->status ?? null) !== 'approved';
                             });
                         @endphp
+                        @if($prerequisiteState && $prerequisiteState['prerequisites']->isNotEmpty())
+                            <div class="bg-white shadow-sm sm:rounded-lg p-6">
+                                <h3 class="text-lg font-semibold text-gray-900">{{ __('Prerequisites') }}</h3>
+                                <p class="text-sm text-gray-500 mt-1">
+                                    {{ __('Finish these courses first. Your history decides whether this course is open to you.') }}
+                                </p>
+
+                                <ul class="mt-4 space-y-2">
+                                    @foreach($prerequisiteState['prerequisites'] as $prerequisite)
+                                        @php
+                                            $prerequisiteDone = in_array((int) $prerequisite->id, $prerequisiteState['completed_ids'], true);
+                                        @endphp
+                                        <li class="flex items-center justify-between gap-3 border border-gray-200 rounded-md px-3 py-2">
+                                            <span class="flex items-center gap-2 min-w-0">
+                                                @if($prerequisiteDone)
+                                                    <svg class="h-4 w-4 text-emerald-600 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7" /></svg>
+                                                @else
+                                                    <svg class="h-4 w-4 text-amber-500 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" /></svg>
+                                                @endif
+                                                <a href="{{ route('modules.show', $prerequisite) }}"
+                                                    class="text-sm font-medium text-gray-900 hover:text-indigo-600 truncate">
+                                                    {{ $prerequisite->title }}
+                                                </a>
+                                            </span>
+                                            <span class="text-[11px] font-semibold uppercase tracking-wide px-2 py-0.5 rounded-full whitespace-nowrap
+                                                {{ $prerequisiteDone ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-700' }}">
+                                                {{ $prerequisiteDone ? __('Completed') : __('Required') }}
+                                            </span>
+                                        </li>
+                                    @endforeach
+                                </ul>
+
+                                @if($missingPrerequisites->isEmpty())
+                                    <p class="mt-3 text-xs text-emerald-700">{{ __('You have completed every prerequisite — this course is open to you.') }}</p>
+                                @endif
+                            </div>
+                        @endif
+
                         @if($module->status === 'published')
                             @if(!$isEnrolled)
                                 <div class="bg-white shadow-sm sm:rounded-lg p-6">
                                     <h3 class="text-lg font-semibold text-gray-900 mb-4">{{ __('Enroll in Module') }}</h3>
-                                    <p class="text-sm text-gray-600 mb-4">{{ __('Enroll yourself in this module to start learning.') }}</p>
-                                    <form action="{{ route('modules.enroll', $module) }}" method="POST">
-                                        @csrf
-                                        <button type="submit"
-                                            class="w-full inline-flex justify-center px-4 py-2 bg-indigo-600 text-white text-sm font-medium rounded-md hover:bg-indigo-500">
-                                            {{ __('Enroll Now') }}
+
+                                    @if($missingPrerequisites->isNotEmpty())
+                                        <p class="text-sm text-gray-600 mb-3">
+                                            {{ __('Complete the following before you can enroll:') }}
+                                        </p>
+                                        <ul class="mb-4 space-y-1">
+                                            @foreach($missingPrerequisites as $missingPrerequisite)
+                                                <li class="text-sm">
+                                                    <a href="{{ route('modules.show', $missingPrerequisite) }}"
+                                                        class="font-medium text-indigo-600 hover:text-indigo-800">{{ $missingPrerequisite->title }}</a>
+                                                </li>
+                                            @endforeach
+                                        </ul>
+                                        <button type="button" disabled
+                                            class="w-full inline-flex justify-center px-4 py-2 bg-gray-200 text-gray-500 text-sm font-medium rounded-md cursor-not-allowed">
+                                            {{ __('Enrollment locked') }}
                                         </button>
-                                    </form>
+                                    @else
+                                        <p class="text-sm text-gray-600 mb-4">{{ __('Enroll yourself in this module to start learning.') }}</p>
+                                        <form action="{{ route('modules.enroll', $module) }}" method="POST">
+                                            @csrf
+                                            <button type="submit"
+                                                class="w-full inline-flex justify-center px-4 py-2 bg-indigo-600 text-white text-sm font-medium rounded-md hover:bg-indigo-500">
+                                                {{ __('Enroll Now') }}
+                                            </button>
+                                        </form>
+                                    @endif
                                 </div>
                             @else
                                 <div class="bg-white shadow-sm sm:rounded-lg p-6 space-y-4">
@@ -334,48 +371,15 @@
                     @endrole
 
                     @can('assign modules')
-                        <div class="bg-white shadow-sm sm:rounded-lg p-6">
-                            <div class="flex items-center justify-between mb-4">
-                                <h3 class="text-lg font-semibold text-gray-900">{{ __('Assign Module') }}</h3>
-                                <a href="{{ route('modules.assign.index', $module) }}" class="text-sm text-indigo-600 hover:text-indigo-800">
-                                    Manage Assignments &rarr;
-                                </a>
+                        <div class="flex items-center justify-between gap-4 rounded-xl border border-gray-200 bg-white px-4 py-3 shadow-sm sm:px-5">
+                            <div class="min-w-0">
+                                <h3 class="text-sm font-semibold text-gray-900">{{ __('Module assignments') }}</h3>
+                                <p class="mt-0.5 text-xs text-gray-500">{{ __('Manage learners, progress, and performance.') }}</p>
                             </div>
-                            <form action="{{ route('modules.assign', $module) }}" method="POST" class="space-y-4">
-                                @csrf
-                                <div>
-                                    <label class="block text-sm font-medium text-gray-700">{{ __('Learner') }}</label>
-                                    <select name="user_id" required
-                                        class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-indigo-500 focus:ring-indigo-500">
-                                        <option value="">{{ __('Select user') }}</option>
-                                        @foreach ($assignableUsers as $user)
-                                            <option value="{{ $user->id }}">{{ $user->name }}</option>
-                                        @endforeach
-                                    </select>
-                                    @error('user_id')
-                                        <p class="text-sm text-red-600 mt-1">{{ $message }}</p>
-                                    @enderror
-                                </div>
-
-                                <div>
-                                    <label class="block text-sm font-medium text-gray-700">{{ __('Due Date') }}</label>
-                                    <input type="date" name="due_date"
-                                        class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-indigo-500 focus:ring-indigo-500" />
-                                    @error('due_date')
-                                        <p class="text-sm text-red-600 mt-1">{{ $message }}</p>
-                                    @enderror
-                                </div>
-
-                                <button type="submit"
-                                    class="w-full inline-flex justify-center px-4 py-2 bg-indigo-600 text-white text-sm font-medium rounded-md hover:bg-indigo-500">
-                                    {{ __('Assign') }}
-                                </button>
-                            </form>
-                            <div class="mt-4 pt-4 border-t border-gray-200">
-                                <a href="{{ route('modules.evaluations', $module) }}" class="block text-center text-sm text-indigo-600 hover:text-indigo-800">
-                                    View All Evaluations &rarr;
-                                </a>
-                            </div>
+                            <a href="{{ route('modules.assign.index', $module) }}" class="inline-flex shrink-0 items-center gap-2 rounded-lg bg-indigo-600 px-3.5 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-2">
+                                {{ __('Manage Module Assignment') }}
+                                <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 12h14m-6-6 6 6-6 6"/></svg>
+                            </a>
                         </div>
                     @endcan
 

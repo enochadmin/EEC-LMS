@@ -27,6 +27,10 @@ class LearningTimeController extends Controller
 
         $user = $request->user();
 
+        if (! $user->hasRole('learner') || $user->hasRole('admin')) {
+            return response()->json(['tracked' => false], 202);
+        }
+
         $isEnrolled = AssignedModule::where('user_id', $user->id)
             ->where('training_module_id', $data['training_module_id'])
             ->exists();

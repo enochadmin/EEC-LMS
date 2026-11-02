@@ -401,6 +401,63 @@
                     </div>
                 </div>
             @endif
+
+            {{-- Dashboard activity panels now live with the instructor's full reports. --}}
+            <section class="space-y-4">
+                <div>
+                    <h3 class="text-lg font-semibold text-gray-900">{{ __('Recent activity') }}</h3>
+                    <p class="text-sm text-gray-500">{{ __('Recent enrollments, certificates, courses, and learning resources in your reporting scope.') }}</p>
+                </div>
+                <div class="grid gap-4 lg:grid-cols-2">
+                    <div class="rounded-xl border border-gray-200 bg-white p-5 shadow-sm">
+                        <h4 class="font-semibold text-gray-900">{{ __('Recent assignments') }}</h4>
+                        <div class="mt-4 divide-y divide-gray-100">
+                            @forelse($recentAssignments as $assignment)
+                                <div class="flex items-center justify-between gap-3 py-3 first:pt-0 last:pb-0">
+                                    <div class="min-w-0"><p class="truncate text-sm font-medium text-gray-900">{{ $assignment->user->name ?? __('Unknown learner') }}</p><p class="truncate text-xs text-gray-500">{{ $assignment->module->title ?? __('Deleted course') }}</p></div>
+                                    <div class="shrink-0 text-right"><span class="rounded-full bg-gray-100 px-2 py-1 text-[11px] font-medium text-gray-600">{{ ucfirst(str_replace('_', ' ', $assignment->status)) }}</span><p class="mt-1 text-xs text-gray-400">{{ $assignment->created_at->diffForHumans() }}</p></div>
+                                </div>
+                            @empty <p class="py-4 text-sm text-gray-500">{{ __('No recent assignments.') }}</p> @endforelse
+                        </div>
+                    </div>
+
+                    <div class="rounded-xl border border-gray-200 bg-white p-5 shadow-sm">
+                        <h4 class="font-semibold text-gray-900">{{ __('Recent certificates') }}</h4>
+                        <div class="mt-4 divide-y divide-gray-100">
+                            @forelse($recentCertificates as $certificate)
+                                <div class="flex items-center justify-between gap-3 py-3 first:pt-0 last:pb-0">
+                                    <div class="min-w-0"><p class="truncate text-sm font-medium text-gray-900">{{ $certificate->user->name ?? __('Unknown learner') }}</p><p class="truncate text-xs text-gray-500">{{ $certificate->module->title ?? __('Deleted course') }}</p></div>
+                                    <div class="shrink-0 text-right"><a href="{{ route('certificates.view', $certificate) }}" class="text-xs font-medium text-indigo-600 hover:underline">{{ $certificate->certificate_number }}</a><p class="mt-1 text-xs text-gray-400">{{ ($certificate->issued_at ?? $certificate->created_at)?->diffForHumans() }}</p></div>
+                                </div>
+                            @empty <p class="py-4 text-sm text-gray-500">{{ __('No recent certificates.') }}</p> @endforelse
+                        </div>
+                    </div>
+
+                    <div class="rounded-xl border border-gray-200 bg-white p-5 shadow-sm">
+                        <h4 class="font-semibold text-gray-900">{{ __('Recently updated courses') }}</h4>
+                        <div class="mt-4 divide-y divide-gray-100">
+                            @forelse($recentModules as $module)
+                                <a href="{{ route('modules.show', $module) }}" class="flex items-center justify-between gap-3 py-3 first:pt-0 last:pb-0">
+                                    <span class="min-w-0"><span class="block truncate text-sm font-medium text-indigo-600">{{ $module->title }}</span><span class="block text-xs text-gray-500">{{ $module->category->name ?? __('Uncategorized') }}</span></span>
+                                    <span class="shrink-0 text-xs text-gray-400">{{ $module->updated_at->diffForHumans() }}</span>
+                                </a>
+                            @empty <p class="py-4 text-sm text-gray-500">{{ __('No courses in scope.') }}</p> @endforelse
+                        </div>
+                    </div>
+
+                    <div class="rounded-xl border border-gray-200 bg-white p-5 shadow-sm">
+                        <h4 class="font-semibold text-gray-900">{{ __('Recent learning resources') }}</h4>
+                        <div class="mt-4 divide-y divide-gray-100">
+                            @forelse($recentKnowledge as $file)
+                                <a href="{{ route('knowledge.download', $file) }}" class="flex items-center justify-between gap-3 py-3 first:pt-0 last:pb-0">
+                                    <span class="min-w-0"><span class="block truncate text-sm font-medium text-indigo-600">{{ $file->title }}</span><span class="block truncate text-xs text-gray-500">{{ $file->module->title ?? $file->department->name ?? __('Shared resource') }}</span></span>
+                                    <span class="shrink-0 text-xs text-gray-400">{{ $file->created_at->diffForHumans() }}</span>
+                                </a>
+                            @empty <p class="py-4 text-sm text-gray-500">{{ __('No recent learning resources.') }}</p> @endforelse
+                        </div>
+                    </div>
+                </div>
+            </section>
         </div>
     </div>
 

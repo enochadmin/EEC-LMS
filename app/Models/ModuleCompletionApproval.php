@@ -18,6 +18,10 @@ class ModuleCompletionApproval extends Model
         'notes',
     ];
 
+    protected $casts = [
+        'approved_at' => 'datetime',
+    ];
+
     public function module()
     {
         return $this->belongsTo(TrainingModule::class, 'training_module_id');

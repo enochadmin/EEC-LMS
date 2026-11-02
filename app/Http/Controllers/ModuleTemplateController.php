@@ -4,11 +4,13 @@ namespace App\Http\Controllers;
 
 use App\Models\Category;
 use App\Models\Department;
+use App\Models\MediaItem;
 use App\Models\Question;
 use App\Models\QuestionOption;
 use App\Models\Quiz;
 use App\Models\TrainingModule;
 use App\Models\User;
+use App\Services\MediaService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
@@ -48,6 +50,7 @@ class ModuleTemplateController extends Controller
             'categories' => $categories,
             'departments' => $departments,
             'advisorOptions' => $advisorOptions,
+            'prerequisiteOptions' => TrainingModule::orderBy('title')->get(['id', 'title', 'status']),
             'draft' => session(self::DRAFT_KEY),
         ]);
     }
@@ -60,9 +63,14 @@ class ModuleTemplateController extends Controller
             'department_id' => ['nullable', 'exists:departments,id'],
             'advisors' => ['nullable', 'array'],
             'advisors.*' => ['integer', 'exists:users,id'],
+            'prerequisites' => ['nullable', 'array'],
+            'prerequisites.*' => ['integer', 'exists:training_modules,id'],
             'description' => ['nullable', 'string'],
             'duration_minutes' => ['nullable', 'integer', 'min:1'],
             'status' => ['nullable', Rule::in(['draft', 'published', 'archived'])],
+            'course_type' => ['required', Rule::in(['sequential', 'free'])],
+            'assignment_submission_required' => ['nullable', 'boolean'],
+            'peer_feedback_required' => ['nullable', 'boolean'],
             'structure' => ['required', 'string'],
         ]);
 
@@ -101,8 +109,12 @@ class ModuleTemplateController extends Controller
             'description' => $data['description'] ?? null,
             'duration_minutes' => $data['duration_minutes'] ?? null,
             'status' => $data['status'] ?? 'draft',
+            'course_type' => $data['course_type'],
+            'assignment_submission_required' => $request->boolean('assignment_submission_required'),
+            'peer_feedback_required' => $request->boolean('peer_feedback_required'),
             'department_id' => $data['department_id'] ?? null,
             'advisors' => array_map('intval', $data['advisors'] ?? []),
+            'prerequisites' => array_map('intval', $data['prerequisites'] ?? []),
             'rows' => $clean,
         ]]);
 
@@ -247,6 +259,9 @@ class ModuleTemplateController extends Controller
                 'description' => $draft['description'],
                 'duration_minutes' => $draft['duration_minutes'],
                 'status' => $draft['status'] ?? 'draft',
+                'course_type' => $draft['course_type'] ?? 'sequential',
+                'assignment_submission_required' => $draft['assignment_submission_required'] ?? false,
+                'peer_feedback_required' => $draft['peer_feedback_required'] ?? false,
                 'created_by' => $request->user()->id,
             ]);
 
@@ -258,6 +273,9 @@ class ModuleTemplateController extends Controller
                 ['assigned_by' => $request->user()->id]
             );
         }
+
+            // Prerequisites were chosen in step 1 of the wizard.
+            $module->prerequisites()->sync($draft['prerequisites'] ?? []);
         $lessons = collect($draft['rows'])->where('type', 'lesson')->values();
 
             foreach ($lessons as $index => $row) {
@@ -271,7 +289,7 @@ class ModuleTemplateController extends Controller
                     'order' => $index + 1,
                 ]);
 
-                $lesson->update($this->resolveFiles($lesson, $source, $uploads, $warnings));
+                $this->attachFiles($lesson, $source, $uploads, $warnings);
                 $createdLessonIds[] = $lesson->id;
             }
 
@@ -366,15 +384,15 @@ class ModuleTemplateController extends Controller
     }
 
     /**
-     * Attach uploaded media to a lesson by matching the filename written in the
-     * CSV against the files actually uploaded. Unmatched names are reported
+     * Attach the uploaded media to a lesson by matching the filename written in
+     * the CSV against the files actually uploaded. Unmatched names are reported
      * instead of failing the whole import.
      */
-    private function resolveFiles($lesson, array $source, array $uploads, array &$warnings): array
+    private function attachFiles($lesson, array $source, array $uploads, array &$warnings): void
     {
-        $attributes = [];
+        $media = app(MediaService::class);
 
-        foreach (['media_file' => 'video', 'attachment_file' => 'attachment'] as $column => $kind) {
+        foreach (['media_file' => MediaItem::KIND_VIDEO, 'attachment_file' => MediaItem::KIND_DOCUMENT] as $column => $kind) {
             $name = trim((string) ($source[$column] ?? ''));
 
             if ($name === '') {
@@ -388,19 +406,13 @@ class ModuleTemplateController extends Controller
                 continue;
             }
 
-            $extension = strtolower($file->getClientOriginalExtension());
-            $path = $file->store($kind === 'video' ? 'lessons/videos' : 'lessons/files', 'public');
-
-            if ($kind === 'video') {
-                $attributes['video_path'] = $path;
-            } elseif ($extension === 'pdf') {
-                $attributes['pdf_file_path'] = $path;
-            } else {
-                $attributes['attachment_path'] = $path;
-            }
+            $media->storeFiles(
+                $lesson,
+                [$file],
+                $kind,
+                $kind === MediaItem::KIND_VIDEO ? 'lessons/videos' : 'lessons/files'
+            );
         }
-
-        return $attributes;
     }
 
     /**

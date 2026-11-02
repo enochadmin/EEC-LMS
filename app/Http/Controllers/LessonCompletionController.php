@@ -81,7 +81,7 @@ class LessonCompletionController extends Controller
         $progress = app(ProgressService::class)
             ->recalculate($completion->user_id, $completion->training_module_id);
 
-        $completion->user->notify(new WorkflowNotification(
+        app(\App\Services\WorkflowNotificationService::class)->send($completion->user, new WorkflowNotification(
             type: 'lesson_approved',
             message: "Your completion of '{$completion->lesson->title}' was approved.",
             url: route('modules.lessons.show', [$completion->module, $completion->lesson]),
@@ -119,7 +119,7 @@ class LessonCompletionController extends Controller
         app(ProgressService::class)
             ->recalculate($completion->user_id, $completion->training_module_id);
 
-        $completion->user->notify(new WorkflowNotification(
+        app(\App\Services\WorkflowNotificationService::class)->send($completion->user, new WorkflowNotification(
             type: 'lesson_rejected',
             message: "Your completion of '{$completion->lesson->title}' was sent back: {$data['reason']}",
             url: route('modules.lessons.show', [$completion->module, $completion->lesson]),
@@ -156,13 +156,17 @@ class LessonCompletionController extends Controller
 
         $assignment = \App\Models\AssignedModule::where('training_module_id', $module->id)
             ->where('user_id', $completion->user_id)
-            ->with('assigner')
             ->first();
 
-        $reviewer = $assignment?->assigner ?? $module->creator;
+        $reviewer = $assignment
+            ? app(\App\Services\WorkflowNotificationService::class)->primaryCourseReviewer($assignment)
+            : $module->creator;
 
         if ($reviewer) {
-            $reviewer->notify(new ModuleCompletionApprovalRequestNotification($module, $completion->user));
+            app(\App\Services\WorkflowNotificationService::class)->send(
+                $reviewer,
+                new ModuleCompletionApprovalRequestNotification($module, $completion->user),
+            );
         }
     }
 

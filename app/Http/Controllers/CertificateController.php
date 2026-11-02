@@ -14,7 +14,7 @@ class CertificateController extends Controller
 {
     public function __construct()
     {
-        $this->middleware('permission:view certificates');
+        $this->middleware('permission:view certificates')->only('index');
     }
 
     /**
@@ -38,17 +38,19 @@ class CertificateController extends Controller
     }
 
     /**
-     * Certificate management: admins see everything, instructors see the
-     * certificates they issued or that belong to modules they own.
+     * Certificate management: admins see learner certificates, while
+     * instructors see certificates they issued or for modules they own.
      */
     public function adminIndex(Request $request)
     {
         $user = $request->user();
         $isAdmin = $user->hasRole('admin');
 
-        $query = Certificate::with(['module', 'user', 'issuer'])->latest();
+        $query = Certificate::with(['module', 'user.department', 'issuer'])->latest();
 
-        if (! $isAdmin) {
+        if ($isAdmin) {
+            $query->whereHas('user', fn ($q) => $q->role('learner'));
+        } else {
             $query->where(function ($q) use ($user) {
                 $q->where('issued_by', $user->id)
                     ->orWhereHas('module', function ($sub) use ($user) {
@@ -57,7 +59,15 @@ class CertificateController extends Controller
             });
         }
 
-        if ($search = $request->get('search')) {
+        $filters = $request->validate([
+            'search' => ['nullable', 'string', 'max:100'],
+            'module_id' => ['nullable', 'integer', 'exists:training_modules,id'],
+            'department_id' => ['nullable', 'integer', 'exists:departments,id'],
+            'date_from' => ['nullable', 'date'],
+            'date_to' => ['nullable', 'date', 'after_or_equal:date_from'],
+        ]);
+
+        if ($search = $filters['search'] ?? null) {
             $query->where(function ($q) use ($search) {
                 $q->whereHas('user', function ($uq) use ($search) {
                     $uq->where('name', 'like', "%{$search}%");
@@ -67,9 +77,18 @@ class CertificateController extends Controller
             });
         }
 
-        $certificates = $query->paginate(20)->appends(['search' => $search]);
+        if ($isAdmin) {
+            $query->when($filters['module_id'] ?? null, fn ($q, $moduleId) => $q->where('training_module_id', $moduleId))
+                ->when($filters['department_id'] ?? null, fn ($q, $departmentId) => $q->whereHas('user', fn ($uq) => $uq->where('department_id', $departmentId)))
+                ->when($filters['date_from'] ?? null, fn ($q, $date) => $q->whereDate('issued_at', '>=', $date))
+                ->when($filters['date_to'] ?? null, fn ($q, $date) => $q->whereDate('issued_at', '<=', $date));
+        }
 
-        return view('certificates.admin', compact('certificates', 'isAdmin'));
+        $certificates = $query->paginate(20)->appends($filters);
+        $modules = $isAdmin ? TrainingModule::orderBy('title')->get(['id', 'title']) : collect();
+        $departments = $isAdmin ? \App\Models\Department::orderBy('name')->get(['id', 'name']) : collect();
+
+        return view('certificates.admin', compact('certificates', 'isAdmin', 'modules', 'departments', 'filters'));
     }
 
     /**
@@ -84,12 +103,17 @@ class CertificateController extends Controller
             'valid_until.after' => 'The expiry date must be in the future.',
         ]);
 
+        $cycleNumber = (int) (\App\Models\AssignedModule::where('user_id', $user->id)
+            ->where('training_module_id', $module->id)
+            ->value('cycle_number') ?? 1);
+
         $existing = Certificate::where('user_id', $user->id)
             ->where('training_module_id', $module->id)
+            ->where('cycle_number', $cycleNumber)
             ->first();
 
         if ($existing) {
-            return redirect()->back()->with('status', 'Certificate already issued for this user and module.');
+            return redirect()->back()->with('status', 'Certificate already issued for this course cycle.');
         }
 
         app(CertificateService::class)->issue(

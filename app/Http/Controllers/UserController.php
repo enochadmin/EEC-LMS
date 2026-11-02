@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use App\Models\User;
 use App\Models\UserHasRole;
 use App\Models\Department;
+use App\Services\PrerequisiteService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Password;
@@ -364,7 +365,7 @@ class UserController extends Controller
     {
         $user = $request->user();
         
-        if (!$user->hasRole('learner')) {
+        if (!$user->hasRole('learner') || $user->hasRole('admin')) {
             return redirect()->back()->with('error', 'Only learners can enroll in modules.');
         }
 
@@ -372,6 +373,15 @@ class UserController extends Controller
 
         if ($module->status !== 'published') {
             return redirect()->back()->with('error', 'This module is not available for enrollment.');
+        }
+
+        // A course may build on others. The gate reads the learner's own
+        // completion history, so nothing can be started out of order.
+        $prerequisites = app(PrerequisiteService::class);
+        $missing = $prerequisites->missingFor($user, $module);
+
+        if ($missing->isNotEmpty()) {
+            return redirect()->back()->with('error', $prerequisites->blockMessage($missing));
         }
 
         // Check if already enrolled
@@ -394,11 +404,50 @@ class UserController extends Controller
         }
 
         // Create pending enrollment request
-        \App\Models\EnrollmentRequest::create([
+        $enrollmentRequest = \App\Models\EnrollmentRequest::create([
             'training_module_id' => $moduleId,
             'user_id' => $user->id,
             'status' => 'pending',
         ]);
+
+        $notifier = app(\App\Services\WorkflowNotificationService::class);
+        $reviewers = $notifier->moduleInstructors($module);
+
+        foreach ($reviewers as $reviewer) {
+            $notifier->notify(
+                $reviewer,
+                'enrollment_requested',
+                "{$user->name} requested enrollment in '{$module->title}'.",
+                route('enrollment-approvals.index'),
+                [
+                    'enrollment_request_id' => $enrollmentRequest->id,
+                    'learner_id' => $user->id,
+                    'learner_name' => $user->name,
+                    'course_id' => $module->id,
+                    'course_title' => $module->title,
+                ],
+                "enrollment-request:{$enrollmentRequest->id}:submitted:{$reviewer->id}",
+            );
+        }
+
+        if ($reviewers->isEmpty()) {
+            foreach ($notifier->admins() as $admin) {
+                $notifier->notify(
+                    $admin,
+                    'enrollment_request_needs_instructor',
+                    "{$user->name} requested '{$module->title}', but the course has no instructor assigned to review it.",
+                    route('modules.show', $module),
+                    [
+                        'enrollment_request_id' => $enrollmentRequest->id,
+                        'learner_id' => $user->id,
+                        'learner_name' => $user->name,
+                        'course_id' => $module->id,
+                        'course_title' => $module->title,
+                    ],
+                    "enrollment-request:{$enrollmentRequest->id}:needs-instructor:{$admin->id}",
+                );
+            }
+        }
 
         return redirect()
             ->route('modules.show', $module)

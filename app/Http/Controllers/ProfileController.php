@@ -3,6 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Http\Requests\ProfileUpdateRequest;
+use App\Services\LearningHistoryService;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
@@ -18,6 +19,21 @@ class ProfileController extends Controller
     {
         return view('profile.edit', [
             'user' => $request->user(),
+            // A short history sits on the profile itself; the full record has
+            // its own page.
+            'history' => app(LearningHistoryService::class)->summary($request->user(), 5),
+        ]);
+    }
+
+    /**
+     * The learner's full learning history: completed courses, the courses in
+     * progress and the enrolment requests still waiting on an instructor.
+     */
+    public function history(Request $request): View
+    {
+        return view('profile.history', [
+            'user' => $request->user(),
+            'history' => app(LearningHistoryService::class)->summary($request->user()),
         ]);
     }
 

@@ -2,12 +2,14 @@
 
 namespace App\Models;
 
+use App\Models\Concerns\HasMedia;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 
 class Lesson extends Model
 {
     use HasFactory;
+    use HasMedia;
 
     protected $fillable = [
         'training_module_id',
@@ -25,6 +27,11 @@ class Lesson extends Model
     public function module()
     {
         return $this->belongsTo(TrainingModule::class, 'training_module_id');
+    }
+
+    public function quizzes()
+    {
+        return $this->hasMany(Quiz::class);
     }
 }
 

@@ -55,6 +55,12 @@
                                         </td>
                                         <td class="px-4 py-2 text-gray-700">
                                             {{ $requestItem->module->title }}
+                                            @php $missing = $missingPrerequisites[$requestItem->id] ?? collect(); @endphp
+                                            @if($missing->isNotEmpty())
+                                                <div class="mt-1 text-xs text-amber-700">
+                                                    {{ __('Prerequisite missing: :list', ['list' => $missing->pluck('title')->implode(', ')]) }}
+                                                </div>
+                                            @endif
                                         </td>
                                         <td class="px-4 py-2 text-gray-500">
                                             {{ $requestItem->created_at->diffForHumans() }}

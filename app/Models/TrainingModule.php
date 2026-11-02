@@ -2,12 +2,19 @@
 
 namespace App\Models;
 
+use App\Models\Concerns\HasMedia;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 
 class TrainingModule extends Model
 {
     use HasFactory;
+    use HasMedia;
+
+    protected function casts(): array
+    {
+        return ['peer_feedback_required' => 'boolean', 'assignment_submission_required' => 'boolean'];
+    }
 
     protected $fillable = [
         'title',
@@ -17,9 +24,12 @@ class TrainingModule extends Model
         'duration_minutes',
         'created_by',
         'status',
+        'course_type',
         'pdf_file_path',
         'video_file_path',
         'youtube_link',
+        'peer_feedback_required',
+        'assignment_submission_required',
     ];
 
     public function category()
@@ -47,9 +57,42 @@ class TrainingModule extends Model
         return $this->hasMany(AssignedModule::class);
     }
 
+    public function courseAssignments()
+    {
+        return $this->hasMany(CourseAssignment::class);
+    }
+
     public function creator()
     {
         return $this->belongsTo(User::class, 'created_by');
+    }
+
+    /**
+     * Courses that must be completed before a learner may enrol in this one.
+     */
+    public function prerequisites()
+    {
+        return $this->belongsToMany(
+            TrainingModule::class,
+            'module_prerequisites',
+            'training_module_id',
+            'prerequisite_module_id'
+        )->withTimestamps();
+    }
+
+    public function dependents()
+    {
+        return $this->belongsToMany(
+            TrainingModule::class,
+            'module_prerequisites',
+            'prerequisite_module_id',
+            'training_module_id'
+        )->withTimestamps();
+    }
+
+    public function hasPrerequisites(): bool
+    {
+        return $this->prerequisites()->exists();
     }
 
     /**

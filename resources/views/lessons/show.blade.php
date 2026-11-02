@@ -76,43 +76,15 @@
                     </div>
                 @endif
 
-                <!-- MP4 Video File -->
-                @if ($lesson->video_path)
-                    <div class="mt-6">
-                        <h3 class="font-semibold text-gray-900 mb-2">{{ __('Video') }}</h3>
-                        <div class="w-full">
-                            <video controls class="w-full rounded-md" style="max-height: 500px;">
-                                <source src="{{ Storage::url($lesson->video_path) }}" type="video/mp4">
-                                {{ __('Your browser does not support the video tag.') }}
-                            </video>
-                        </div>
-                    </div>
+                <!-- Uploaded videos: the first one plays, then "Watch the next video" -->
+                @if ($lesson->hasVideos())
+                    <x-video-playlist :videos="$lesson->videos()" :title="__('Videos')" />
                 @endif
 
-                <!-- PDF File -->
-                @if ($lesson->pdf_file_path)
-                    <div class="mt-6">
-                        <h3 class="font-semibold text-gray-900 mb-2">{{ __('PDF Document') }}</h3>
-                        <div class="border border-gray-200 rounded-md p-4 bg-gray-50">
-                            <div class="flex items-center justify-between">
-                                <div class="flex items-center space-x-3">
-                                    <svg class="h-8 w-8 text-red-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7 21h10a2 2 0 002-2V9.414a1 1 0 00-.293-.707l-5.414-5.414A1 1 0 0012.586 3H7a2 2 0 00-2 2v14a2 2 0 002 2z"></path>
-                                    </svg>
-                                    <div>
-                                        <p class="text-sm font-medium text-gray-900">{{ __('PDF Document') }}</p>
-                                        <p class="text-xs text-gray-500">{{ __('Click to view or download') }}</p>
-                                    </div>
-                                </div>
-                                <a href="{{ Storage::url($lesson->pdf_file_path) }}" target="_blank"
-                                    class="inline-flex items-center px-4 py-2 bg-indigo-600 text-white text-sm font-medium rounded-md hover:bg-indigo-500">
-                                    {{ __('View PDF') }}
-                                </a>
-                            </div>
-                        </div>
-                    </div>
+                <!-- Every PDF / handout uploaded for this lesson -->
+                @if ($lesson->hasDocuments())
+                    <x-document-list :documents="$lesson->documents()" :title="__('Documents')" />
                 @endif
-
                 <!-- Legacy Attachment Path -->
                 @if ($lesson->attachment_path)
                     <div class="mt-4">

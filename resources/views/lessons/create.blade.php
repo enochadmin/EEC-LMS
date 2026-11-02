@@ -46,23 +46,19 @@
                         @enderror
                     </div>
 
-                    <!-- File Attachments Section -->
+                    <!-- Media: any number of videos and PDFs -->
                     <div class="border-t border-gray-200 pt-6">
-                        <h3 class="text-lg font-medium text-gray-900 mb-4">{{ __('Media & Attachments') }}</h3>
-                        
+                        <h3 class="text-lg font-medium text-gray-900 mb-1">{{ __('Media & Attachments') }}</h3>
+                        <p class="text-sm text-gray-500 mb-4">
+                            {{ __('Upload the videos and the handouts for this lesson. The first video plays first; learners then move through the rest with the "Watch the next video" button.') }}
+                        </p>
+
                         <div class="space-y-4">
-                            <!-- Video File (MP4) -->
-                            <div>
-                                <label class="block text-sm font-medium text-gray-700 mb-2">
-                                    {{ __('Video File (MP4)') }}
-                                    <span class="text-xs text-gray-500">(Max: 30MB — MP4, MOV, AVI, WMV)</span>
-                                </label>
-                                <input type="file" name="video_file" accept=".mp4,.avi,.mov,.wmv"
-                                    class="block w-full text-sm text-gray-500 file:mr-4 file:py-2 file:px-4 file:rounded-md file:border-0 file:text-sm file:font-semibold file:bg-indigo-50 file:text-indigo-700 hover:file:bg-indigo-100" />
-                                @error('video_file')
-                                    <p class="text-sm text-red-600 mt-1">{{ $message }}</p>
-                                @enderror
-                            </div>
+                            <x-media-uploads name="video_files" kind="video" accept=".mp4,.mov,.avi,.wmv,.webm"
+                                :label="__('Videos')"
+                                :hint="__('Add the videos in the order they should be watched. Up to 30MB each; one save can carry about :limit in total.', ['limit' => ini_get('post_max_size')])"
+                                :max-file-size="30 * 1024 * 1024"
+                                max-label="30MB" />
 
                             <!-- YouTube Links (multiple) -->
                             <div x-data="{ links: [{ value: '{{ old('youtube_link') }}' }@if(old('youtube_links')) , @json(collect(old('youtube_links'))->map(fn($l)=>['value'=>$l])->values()) @endif].filter(l => l.value !== '') }">
@@ -83,27 +79,19 @@
                                 <button type="button" @click="links.push({value:''})" class="text-xs text-indigo-600 hover:underline">
                                     + {{ __('Add Video') }}
                                 </button>
-                                <p class="mt-1 text-xs text-gray-500">You can upload a video file OR provide one or more YouTube links.</p>
+                                <p class="mt-1 text-xs text-gray-500">You can upload video files OR provide one or more YouTube links.</p>
                                 @error('youtube_links.*')
                                     <p class="text-sm text-red-600 mt-1">{{ $message }}</p>
                                 @enderror
                             </div>
 
-                            <!-- PDF File -->
-                            <div>
-                                <label class="block text-sm font-medium text-gray-700 mb-2">
-                                    {{ __('PDF File') }}
-                                    <span class="text-xs text-gray-500">(Max: 10MB)</span>
-                                </label>
-                                <input type="file" name="pdf_file" accept=".pdf"
-                                    class="block w-full text-sm text-gray-500 file:mr-4 file:py-2 file:px-4 file:rounded-md file:border-0 file:text-sm file:font-semibold file:bg-indigo-50 file:text-indigo-700 hover:file:bg-indigo-100" />
-                                @error('pdf_file')
-                                    <p class="text-sm text-red-600 mt-1">{{ $message }}</p>
-                                @enderror
-                            </div>
+                            <x-media-uploads name="pdf_files" kind="document" accept=".pdf"
+                                :label="__('PDF documents')"
+                                :hint="__('Add as many PDFs as this lesson needs. Up to 10MB per file.')"
+                                :max-file-size="10 * 1024 * 1024"
+                                max-label="10MB" />
                         </div>
                     </div>
-
                     <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
                         <div>
                             <label class="block text-sm font-medium text-gray-700">{{ __('Display Order') }}</label>

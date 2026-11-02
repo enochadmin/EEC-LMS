@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Models\Certificate;
+use App\Models\AssignedModule;
 use App\Models\TrainingModule;
 use App\Models\User;
 use App\Notifications\CertificateIssuedNotification;
@@ -31,8 +32,13 @@ class CertificateService
         ?int $issuedBy = null,
         ?Carbon $validUntil = null,
     ): Certificate {
+        $cycleNumber = (int) (AssignedModule::where('user_id', $user->id)
+            ->where('training_module_id', $module->id)
+            ->value('cycle_number') ?? 1);
+
         $existing = Certificate::where('user_id', $user->id)
             ->where('training_module_id', $module->id)
+            ->where('cycle_number', $cycleNumber)
             ->first();
 
         if ($existing) {
@@ -47,11 +53,12 @@ class CertificateService
             'file_path' => 'certificates/' . uniqid('cert-', true) . '.pdf',
             'issued_at' => now(),
             'valid_until' => $validUntil,
+            'cycle_number' => $cycleNumber,
         ]);
 
         $this->generatePdf($certificate);
 
-        $user->notify(new CertificateIssuedNotification($certificate));
+        app(WorkflowNotificationService::class)->send($user, new CertificateIssuedNotification($certificate));
 
         return $certificate;
     }

@@ -52,13 +52,17 @@ class RetakeRequestController extends Controller
         if ($module) {
             $assignment = \App\Models\AssignedModule::where('training_module_id', $module->id)
                 ->where('user_id', auth()->id())
-                ->with('assigner')
                 ->first();
 
-            $notifiable = $assignment?->assigner ?? $module->creator;
+            $notifiable = $assignment
+                ? app(\App\Services\WorkflowNotificationService::class)->primaryCourseReviewer($assignment)
+                : $module->creator;
             
             if ($notifiable && $retakeRequest->wasRecentlyCreated) {
-                $notifiable->notify(new \App\Notifications\RetakeRequestNotification($retakeRequest));
+                app(\App\Services\WorkflowNotificationService::class)->send(
+                    $notifiable,
+                    new \App\Notifications\RetakeRequestNotification($retakeRequest),
+                );
                 \Illuminate\Support\Facades\Log::info("Retake requested by user " . auth()->id() . " for " . $data['requestable_type'] . " " . $model->id);
             }
         }
@@ -124,7 +128,10 @@ class RetakeRequestController extends Controller
         }
 
         // Notify learner about response
-        $retakeRequest->user->notify(new \App\Notifications\RetakeResponseNotification($retakeRequest));
+        app(\App\Services\WorkflowNotificationService::class)->send(
+            $retakeRequest->user,
+            new \App\Notifications\RetakeResponseNotification($retakeRequest),
+        );
 
         return redirect()->back()->with('status', 'Request ' . $data['status']);
     }
