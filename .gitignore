@@ -34,3 +34,4 @@ Thumbs.db
 /patch_*.php
 /smoke.php
 *.tmp
+sf_proc_00.*

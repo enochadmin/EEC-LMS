@@ -106,6 +106,8 @@
                     </div>
                 </section>
 
+                @include('modules.partials.catalog-details-fields', ['module' => $module])
+
                 <section class="overflow-visible rounded-2xl border border-gray-200 bg-white shadow-sm">
                     <div class="border-b border-gray-100 px-6 py-5 sm:px-8">
                         <h2 class="text-lg font-semibold text-gray-900">{{ __('Learning setup') }}</h2>

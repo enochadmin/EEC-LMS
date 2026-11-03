@@ -6,13 +6,14 @@
         @can('assign modules')
         <section class="bg-white rounded-lg shadow p-6">
             <h3 class="font-semibold text-lg mb-4">{{ __('Create assignment') }}</h3>
-            <form method="POST" action="{{ route('coursework.store', $module) }}" class="space-y-4">@csrf
-                <div><label class="block text-sm font-medium">{{ __('Title') }}</label><input name="title" required class="mt-1 w-full rounded border-gray-300">@error('title')<p class="text-red-600 text-sm">{{ $message }}</p>@enderror</div>
-                <div><label class="block text-sm font-medium">{{ __('Instructions') }}</label><textarea name="instructions" rows="4" class="mt-1 w-full rounded border-gray-300"></textarea></div>
-                <div class="grid sm:grid-cols-2 gap-4"><div><label class="block text-sm font-medium">{{ __('Due date') }}</label><input type="datetime-local" name="due_at" class="mt-1 w-full rounded border-gray-300"></div>
+            <form method="POST" enctype="multipart/form-data" action="{{ route('coursework.store', $module) }}" class="space-y-4">@csrf
+                <div><label class="block text-sm font-medium">{{ __('Assignment title') }} <span class="text-red-500">*</span></label><input name="title" value="{{ old('title') }}" required class="mt-1 w-full rounded-xl border-gray-300">@error('title')<p class="text-red-600 text-sm">{{ $message }}</p>@enderror</div>
+                <div><label class="block text-sm font-medium">{{ __('Questions and instructions') }}</label><textarea name="instructions" rows="5" class="mt-1 w-full rounded-xl border-gray-300">{{ old('instructions') }}</textarea>@error('instructions')<p class="text-red-600 text-sm">{{ $message }}</p>@enderror</div>
+                <div><label class="block text-sm font-medium">{{ __('Question sheet attachment (optional)') }}</label><input type="file" name="attachment" accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx" class="mt-1 block w-full text-sm">@error('attachment')<p class="text-red-600 text-sm">{{ $message }}</p>@enderror<p class="mt-1 text-xs text-gray-500">{{ __('PDF, Word, Excel, or PowerPoint; maximum 20 MB.') }}</p></div>
+                <div class="grid sm:grid-cols-2 gap-4"><div><label class="block text-sm font-medium">{{ __('Submission deadline') }} <span class="text-red-500">*</span></label><input type="datetime-local" name="due_at" value="{{ old('due_at') }}" required min="{{ now()->format('Y-m-d\\TH:i') }}" class="mt-1 w-full rounded-xl border-gray-300">@error('due_at')<p class="text-red-600 text-sm">{{ $message }}</p>@enderror</div>
                     @if($module->peer_feedback_required && $module->assignment_submission_required)<div><label class="block text-sm font-medium">{{ __('Peer reviews needed') }}</label><input type="number" name="peer_reviews_required" min="1" max="5" value="1" class="mt-1 w-full rounded border-gray-300"><label class="mt-2 inline-flex gap-2 text-sm"><input type="checkbox" name="peer_review_enabled" value="1" checked>{{ __('Enable peer review for this assignment') }}</label></div>@endif
                 </div>
-                <button class="rounded bg-indigo-600 px-4 py-2 text-white">{{ __('Create assignment') }}</button>
+                <button class="rounded-xl bg-indigo-600 px-5 py-2.5 font-semibold text-white hover:bg-indigo-700">{{ __('Publish assignment') }}</button>
             </form>
         </section>
         @endcan

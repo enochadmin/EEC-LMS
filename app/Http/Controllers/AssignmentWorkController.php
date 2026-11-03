@@ -9,6 +9,7 @@ use App\Models\CourseAssignment;
 use App\Models\PeerReview;
 use App\Models\TrainingModule;
 use App\Models\User;
+use App\Services\WorkflowNotificationService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Validation\Rule;
@@ -29,7 +30,8 @@ class AssignmentWorkController extends Controller
         abort_unless($module->assignment_submission_required || $module->peer_feedback_required, 422, 'Enable assignment submissions or peer feedback for this course first.');
         $data = $request->validate([
             'title' => ['required', 'string', 'max:255'], 'instructions' => ['nullable', 'string'],
-            'due_at' => ['nullable', 'date'], 'peer_review_enabled' => ['nullable', 'boolean'],
+            'attachment' => ['nullable', 'file', 'mimes:pdf,doc,docx,xls,xlsx,ppt,pptx', 'max:20480'],
+            'due_at' => ['required', 'date', 'after:now'], 'peer_review_enabled' => ['nullable', 'boolean'],
             'peer_reviews_required' => ['nullable', 'integer', 'min:1', 'max:5'],
         ]);
         $data['created_by'] = $request->user()->id;
@@ -37,7 +39,24 @@ class AssignmentWorkController extends Controller
         $data['allowed_extensions'] = ['pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx'];
         $data['peer_review_enabled'] = $request->boolean('peer_review_enabled') && $module->assignment_submission_required && $module->peer_feedback_required;
         $data['peer_reviews_required'] = $data['peer_review_enabled'] ? (int) ($data['peer_reviews_required'] ?? 1) : 0;
-        CourseAssignment::create($data);
+        unset($data['attachment']);
+        if ($request->hasFile('attachment')) {
+            $file = $request->file('attachment');
+            $data['attachment_path'] = $file->store('assignment-briefs/' . $module->id, 'local');
+            $data['attachment_name'] = $file->getClientOriginalName();
+        }
+        $assignment = CourseAssignment::create($data);
+
+        $notifications = app(WorkflowNotificationService::class);
+        foreach ($module->assignments()->with('user')->get()->pluck('user')->filter() as $learner) {
+            $notifications->notify(
+                $learner,
+                'assignment_published',
+                "A new assignment, '{$assignment->title}', is available in '{$module->title}'.",
+                route('coursework.show', $assignment),
+                ['assignment_id' => $assignment->id, 'module_id' => $module->id],
+            );
+        }
         return back()->with('status', 'Assignment created.');
     }
 
@@ -59,6 +78,7 @@ class AssignmentWorkController extends Controller
         $user = $request->user();
         $this->ensureEnrolled($user, $assignment);
         abort_unless($assignment->module->assignment_submission_required, 403);
+        abort_if($assignment->due_at && now()->greaterThan($assignment->due_at), 422, 'The submission deadline has passed.');
         $request->validate(['file' => ['required', 'file', 'mimes:pdf,doc,docx,xls,xlsx,ppt,pptx', 'max:20480'], 'learner_note' => ['nullable', 'string', 'max:5000']]);
         $old = $assignment->submissions()->where('learner_id', $user->id)->first();
         if ($old) Storage::disk('local')->delete($old->file_path);
@@ -68,14 +88,39 @@ class AssignmentWorkController extends Controller
             'file_path' => $file->store('assignment-submissions/' . $assignment->id, 'local'),
             'original_filename' => $file->getClientOriginalName(), 'mime_type' => $file->getMimeType(),
             'file_size' => $file->getSize(), 'learner_note' => $request->input('learner_note'),
-            'status' => 'submitted', 'result' => null, 'reviewed_by' => null, 'reviewed_at' => null,
+            'status' => 'submitted', 'result' => null, 'instructor_feedback' => null, 'reviewed_by' => null, 'reviewed_at' => null,
         ]);
         if ($assignment->peer_review_enabled && $assignment->module->peer_feedback_required) {
             $reviewers = $assignment->module->assignments()->where('user_id', '!=', $user->id)
                 ->inRandomOrder()->limit($assignment->peer_reviews_required)->pluck('user_id');
             foreach ($reviewers as $reviewerId) PeerReview::firstOrCreate(['assignment_submission_id' => $submission->id, 'reviewer_id' => $reviewerId]);
-            if ($reviewers->isNotEmpty()) $submission->update(['status' => 'peer_review']);
+            if ($reviewers->isNotEmpty()) {
+                $submission->update(['status' => 'peer_review']);
+                foreach (User::whereIn('id', $reviewers)->get() as $reviewer) {
+                    app(WorkflowNotificationService::class)->notify(
+                        $reviewer,
+                        'peer_review_requested',
+                        "You have been asked to review a peer's submission for '{$assignment->title}'.",
+                        route('coursework.show', $assignment),
+                        ['assignment_id' => $assignment->id, 'submission_id' => $submission->id],
+                    );
+                }
+            } else {
+                // No peer was available; send directly to the instructor queue.
+                $submission->update(['status' => 'instructor_review']);
+                $this->notifyInstructors($assignment, 'assignment_ready_for_instructor', "A submission for '{$assignment->title}' is ready for instructor review.");
+            }
+        } else {
+            $submission->update(['status' => 'instructor_review']);
+            $this->notifyInstructors($assignment, 'assignment_submitted', "A learner submitted work for '{$assignment->title}'.");
         }
+        app(WorkflowNotificationService::class)->notify(
+            $user,
+            'assignment_submission_received',
+            "Your submission for '{$assignment->title}' was received.",
+            route('coursework.show', $assignment),
+            ['assignment_id' => $assignment->id, 'submission_id' => $submission->id],
+        );
         return back()->with('status', 'Your assignment was submitted.');
     }
 
@@ -87,7 +132,17 @@ class AssignmentWorkController extends Controller
         $data = $request->validate(['feedback' => ['required', 'string', 'min:5', 'max:5000']]);
         $peerReview->update(['feedback' => $data['feedback'], 'status' => 'submitted']);
         $submission = $peerReview->submission;
-        if ($submission->peerReviews()->where('status', '!=', 'submitted')->doesntExist()) $submission->update(['status' => 'instructor_review']);
+        app(WorkflowNotificationService::class)->notify(
+            $submission->learner,
+            'peer_feedback_received',
+            "A peer submitted feedback on your '{$submission->assignment->title}' assignment.",
+            route('coursework.show', $submission->assignment),
+            ['assignment_id' => $submission->course_assignment_id, 'submission_id' => $submission->id],
+        );
+        if ($submission->peerReviews()->where('status', '!=', 'submitted')->doesntExist()) {
+            $submission->update(['status' => 'instructor_review']);
+            $this->notifyInstructors($submission->assignment, 'peer_reviews_completed', "Peer feedback is complete for '{$submission->assignment->title}'; the submission is ready for your review.");
+        }
         return back()->with('status', 'Peer feedback submitted.');
     }
 
@@ -121,8 +176,21 @@ class AssignmentWorkController extends Controller
     public function grade(Request $request, AssignmentSubmission $submission)
     {
         abort_unless($request->user()->can('assign modules'), 403);
+        abort_if(
+            $submission->assignment->peer_review_enabled
+                && $submission->peerReviews()->whereNotIn('status', ['approved', 'rejected'])->exists(),
+            422,
+            'Complete and moderate all required peer feedback before grading this submission.'
+        );
         $data = $request->validate(['result' => ['required', Rule::in(['pass', 'fail'])], 'instructor_feedback' => ['nullable', 'string', 'max:5000']]);
         $submission->update($data + ['status' => $data['result'] === 'pass' ? 'passed' : 'failed', 'reviewed_by' => $request->user()->id, 'reviewed_at' => now()]);
+        app(WorkflowNotificationService::class)->notify(
+            $submission->learner,
+            'assignment_result',
+            "Your '{$submission->assignment->title}' assignment was marked " . strtoupper($data['result']) . '.',
+            route('coursework.show', $submission->assignment),
+            ['assignment_id' => $submission->course_assignment_id, 'submission_id' => $submission->id, 'result' => $data['result']],
+        );
         return back()->with('status', 'Instructor result saved.');
     }
 
@@ -131,6 +199,13 @@ class AssignmentWorkController extends Controller
         abort_unless($request->user()->can('assign modules'), 403);
         $data = $request->validate(['status' => ['required', Rule::in(['approved', 'rejected'])], 'instructor_note' => ['nullable', 'string', 'max:5000']]);
         $peerReview->update($data + ['reviewed_by_instructor' => $request->user()->id, 'instructor_reviewed_at' => now()]);
+        app(WorkflowNotificationService::class)->notify(
+            $peerReview->submission->learner,
+            'peer_feedback_moderated',
+            "Instructor review of peer feedback on '{$peerReview->submission->assignment->title}' is complete.",
+            route('coursework.show', $peerReview->submission->assignment),
+            ['assignment_id' => $peerReview->submission->course_assignment_id, 'submission_id' => $peerReview->assignment_submission_id],
+        );
         return back()->with('status', 'Peer feedback review saved.');
     }
 
@@ -138,6 +213,31 @@ class AssignmentWorkController extends Controller
     {
         abort_unless(auth()->user()->can('assign modules') || $submission->learner_id === auth()->id() || $submission->peerReviews()->where('reviewer_id', auth()->id())->exists(), 403);
         return Storage::disk('local')->download($submission->file_path, $submission->original_filename);
+    }
+
+    public function downloadBrief(CourseAssignment $assignment)
+    {
+        abort_unless($assignment->attachment_path, 404);
+        if (! auth()->user()->can('assign modules')) {
+            $this->ensureEnrolled(auth()->user(), $assignment);
+        }
+
+        return Storage::disk('local')->download($assignment->attachment_path, $assignment->attachment_name);
+    }
+
+    private function notifyInstructors(CourseAssignment $assignment, string $type, string $message): void
+    {
+        $module = $assignment->module;
+        $notifications = app(WorkflowNotificationService::class);
+        foreach ($notifications->moduleInstructors($module) as $instructor) {
+            $notifications->notify(
+                $instructor,
+                $type,
+                $message,
+                route('coursework.review', $assignment),
+                ['assignment_id' => $assignment->id, 'module_id' => $module->id],
+            );
+        }
     }
 
     private function ensureEnrolled(User $user, CourseAssignment $assignment): void

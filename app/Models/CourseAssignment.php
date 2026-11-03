@@ -6,7 +6,7 @@ use Illuminate\Database\Eloquent\Model;
 
 class CourseAssignment extends Model
 {
-    protected $fillable = ['training_module_id', 'created_by', 'title', 'instructions', 'due_at', 'allowed_extensions', 'peer_review_enabled', 'peer_reviews_required'];
+    protected $fillable = ['training_module_id', 'created_by', 'title', 'instructions', 'attachment_path', 'attachment_name', 'due_at', 'allowed_extensions', 'peer_review_enabled', 'peer_reviews_required'];
 
     protected function casts(): array
     {

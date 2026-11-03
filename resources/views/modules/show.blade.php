@@ -114,6 +114,53 @@
                             <h3 class="text-lg font-semibold text-gray-900 mb-2">{{ __('Overview') }}</h3>
                             <p class="text-gray-700 whitespace-pre-line">{{ $module->description ?? __('No description yet.') }}</p>
                         </div>
+
+                        @if ($module->training_topics || $module->learning_outcomes || $module->methodology || $module->target_audience || $module->modality || $module->start_date_description || $module->difficulty_level || $module->certificate_description || $module->provider_name)
+                            <section class="rounded-2xl border border-indigo-100 bg-gradient-to-br from-indigo-50 to-white p-6">
+                                <div class="flex flex-wrap items-start justify-between gap-4">
+                                    <div>
+                                        <p class="text-xs font-semibold uppercase tracking-wider text-indigo-600">{{ __('Course guide') }}</p>
+                                        <h3 class="mt-1 text-xl font-bold text-gray-900">{{ __('What to expect') }}</h3>
+                                    </div>
+                                    <div class="flex flex-wrap gap-2">
+                                        @foreach ([$module->modality, $module->difficulty_level, $module->provider_name] as $badge)
+                                            @if ($badge)<span class="rounded-full border border-indigo-100 bg-white px-3 py-1 text-xs font-medium text-indigo-700">{{ $badge }}</span>@endif
+                                        @endforeach
+                                    </div>
+                                </div>
+
+                                @if ($module->start_date_description || $module->certificate_description)
+                                    <div class="mt-5 grid gap-3 sm:grid-cols-2">
+                                        @if ($module->start_date_description)
+                                            <div class="rounded-xl bg-white p-4"><p class="text-xs font-medium uppercase tracking-wide text-gray-500">{{ __('Schedule') }}</p><p class="mt-1 text-sm font-semibold text-gray-900">{{ $module->start_date_description }}</p></div>
+                                        @endif
+                                        @if ($module->certificate_description)
+                                            <div class="rounded-xl bg-white p-4"><p class="text-xs font-medium uppercase tracking-wide text-gray-500">{{ __('Recognition') }}</p><p class="mt-1 text-sm font-semibold text-gray-900">{{ $module->certificate_description }}</p></div>
+                                        @endif
+                                    </div>
+                                @endif
+
+                                <div class="mt-5 grid gap-6 md:grid-cols-2">
+                                    @foreach ([__('Training topics') => $module->training_topics, __('Learning outcomes') => $module->learning_outcomes] as $heading => $lines)
+                                        @if ($lines)
+                                            <div>
+                                                <h4 class="font-semibold text-gray-900">{{ $heading }}</h4>
+                                                <ul class="mt-2 space-y-2 text-sm text-gray-700">
+                                                    @foreach (preg_split('/\r\n|\r|\n/', $lines) as $line)
+                                                        @if (trim($line))<li class="flex gap-2"><span class="mt-1 text-indigo-500">•</span><span>{{ ltrim(trim($line), '•- ') }}</span></li>@endif
+                                                    @endforeach
+                                                </ul>
+                                            </div>
+                                        @endif
+                                    @endforeach
+                                    @foreach ([__('Methodology') => $module->methodology, __('Target learners') => $module->target_audience] as $heading => $text)
+                                        @if ($text)
+                                            <div><h4 class="font-semibold text-gray-900">{{ $heading }}</h4><p class="mt-2 whitespace-pre-line text-sm leading-6 text-gray-700">{{ $text }}</p></div>
+                                        @endif
+                                    @endforeach
+                                </div>
+                            </section>
+                        @endif
                     </div>
 
                     <div class="bg-white shadow-sm sm:rounded-lg p-6">

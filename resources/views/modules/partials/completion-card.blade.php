@@ -19,11 +19,18 @@
             ->first();
     }
 
-    $allTasksDone = $summary && $summary['total_tasks'] > 0
-        && $summary['completed_tasks'] >= $summary['total_tasks'];
+    $requiredAssignments = $isLearner && $module->assignment_submission_required
+        ? $module->courseAssignments()->with(['submissions' => fn ($query) => $query->where('learner_id', $completionUser->id)])->get()
+        : collect();
+    $assignmentsReady = ! $module->assignment_submission_required
+        || ($requiredAssignments->isNotEmpty() && $requiredAssignments->every(fn ($item) => $item->submissions->first()?->result === 'pass'));
+    $hasCompletionTasks = $summary && ($summary['total_tasks'] > 0 || $requiredAssignments->isNotEmpty());
+    $allTasksDone = $hasCompletionTasks
+        && $summary['completed_tasks'] >= $summary['total_tasks']
+        && $assignmentsReady;
 @endphp
 
-@if($isLearner && $summary && $summary['total_tasks'] > 0)
+@if($isLearner && $hasCompletionTasks)
 
     @if($completion && $completion->status === 'approved')
         <div class="bg-green-50 border border-green-200 rounded-lg p-6 flex items-start gap-4">
@@ -68,7 +75,7 @@
                     </svg>
                 </div>
                 <div class="min-w-0 flex-1">
-                    <h3 class="text-base font-semibold text-indigo-900">{{ __('You have finished every lesson and quiz') }}</h3>
+                    <h3 class="text-base font-semibold text-indigo-900">{{ __('You have finished every required course activity') }}</h3>
                     <p class="text-sm text-indigo-800 mt-1">
                         {{ __('Finalise the whole course to send it to your instructor for approval. This is the step that unlocks your certificate.') }}
                     </p>
@@ -92,6 +99,20 @@
                     </form>
                 </div>
             </div>
+        </div>
+
+    @elseif($module->assignment_submission_required && ! $assignmentsReady)
+        <div class="rounded-lg border border-amber-200 bg-amber-50 p-6">
+            <h3 class="text-base font-semibold text-amber-900">{{ __('Required assignments remain') }}</h3>
+            @if($requiredAssignments->isEmpty())
+                <p class="mt-1 text-sm text-amber-800">{{ __('Your instructor has not published the required assignment yet.') }}</p>
+            @else
+                <ul class="mt-2 list-inside list-disc text-sm text-amber-800">
+                    @foreach($requiredAssignments->filter(fn ($item) => $item->submissions->first()?->result !== 'pass') as $item)
+                        <li>{{ $item->title }} — {{ $item->submissions->first()?->result === 'fail' ? __('Resubmission required') : __('Submit and receive a passing result') }}</li>
+                    @endforeach
+                </ul>
+            @endif
         </div>
 
     @elseif($completion && $completion->status === 'rejected' && $completion->notes)

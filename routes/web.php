@@ -152,6 +152,7 @@ Route::get('/reports/export', [ReportController::class, 'export'])->name('report
     Route::get('modules/{module}/coursework', [AssignmentWorkController::class, 'index'])->name('coursework.index');
     Route::post('modules/{module}/coursework', [AssignmentWorkController::class, 'store'])->name('coursework.store');
     Route::get('coursework/{assignment}', [AssignmentWorkController::class, 'show'])->name('coursework.show');
+    Route::get('coursework/{assignment}/brief', [AssignmentWorkController::class, 'downloadBrief'])->name('coursework.brief.download');
     Route::post('coursework/{assignment}/submit', [AssignmentWorkController::class, 'submit'])->name('coursework.submit');
     Route::post('coursework/{assignment}/discussions', [AssignmentWorkController::class, 'discuss'])->name('coursework.discuss');
     Route::post('discussions/{discussion}/comments', [AssignmentWorkController::class, 'comment'])->name('coursework.comments.store');

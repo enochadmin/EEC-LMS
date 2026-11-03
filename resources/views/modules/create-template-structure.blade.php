@@ -147,6 +147,8 @@
                     </div>
                 </div>
 
+                @include('modules.partials.catalog-details-fields', ['module' => (object) ($draft ?? [])])
+
                 {{-- Structure builder --}}
                 <div class="bg-white shadow-sm sm:rounded-lg p-6" x-data="moduleBuilder(@js($initialRows))">
                     <div class="flex items-center justify-between">

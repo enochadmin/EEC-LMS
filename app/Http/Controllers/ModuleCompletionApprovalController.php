@@ -39,8 +39,11 @@ class ModuleCompletionApprovalController extends Controller
 
         // Gate on the task-based calculation, not a lesson/quiz split.
         $summary = app(ProgressService::class)->summary($user->id, $module->id);
+        $requiredAssignments = $module->assignment_submission_required
+            ? $module->courseAssignments()->with(['submissions' => fn ($query) => $query->where('learner_id', $user->id)])->get()
+            : collect();
 
-        if ($summary['total_tasks'] === 0) {
+        if ($summary['total_tasks'] === 0 && ! $module->assignment_submission_required) {
             return redirect()->back()->with('error', 'This module has no lessons or quizzes yet.');
         }
 
@@ -51,6 +54,22 @@ class ModuleCompletionApprovalController extends Controller
                 . "{$summary['completed_lessons']}/{$summary['total_lessons']} lessons approved, "
                 . "{$summary['completed_quizzes']}/{$summary['total_quizzes']} quizzes passed."
             );
+        }
+
+        if ($module->assignment_submission_required) {
+            if ($requiredAssignments->isEmpty()) {
+                return redirect()->back()->with('error', 'The instructor has enabled required assignments but has not published an assignment yet.');
+            }
+
+            $unfinishedAssignments = $requiredAssignments->filter(function ($courseAssignment) {
+                $submission = $courseAssignment->submissions->first();
+                return ! $submission || $submission->result !== 'pass';
+            });
+
+            if ($unfinishedAssignments->isNotEmpty()) {
+                return redirect()->back()->with('error', 'Pass all required assignments before requesting course completion: '
+                    . $unfinishedAssignments->pluck('title')->implode(', ') . '.');
+            }
         }
 
         $approval = ModuleCompletionApproval::firstOrNew([
