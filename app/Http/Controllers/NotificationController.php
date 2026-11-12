@@ -56,15 +56,22 @@ class NotificationController extends Controller
 
     public function getUnread()
     {
-        $notifications = auth()->user()
+        $user = auth()->user();
+        $notifications = $user
             ->unreadNotifications()
             ->latest()
             ->take(10)
-            ->get();
+            ->get()
+            ->map(fn ($notification) => [
+                'id' => $notification->id,
+                'message' => $notification->data['message'] ?? 'New notification',
+                'time' => $notification->created_at?->diffForHumans(),
+                'open_url' => route('notifications.open', $notification->id),
+            ]);
 
         return response()->json([
             'notifications' => $notifications,
-            'count' => auth()->user()->unreadNotifications()->count(),
+            'count' => $user->unreadNotifications()->count(),
         ]);
     }
 }

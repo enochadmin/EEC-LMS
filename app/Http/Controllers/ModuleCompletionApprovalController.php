@@ -5,9 +5,10 @@ namespace App\Http\Controllers;
 use App\Models\AssignedModule;
 use App\Models\ModuleCompletionApproval;
 use App\Models\TrainingModule;
-use App\Notifications\WorkflowNotification;
 use App\Services\CertificateService;
+use App\Services\NotificationService;
 use App\Services\ProgressService;
+use App\Support\ModuleAccess;
 use Illuminate\Http\Request;
 
 class ModuleCompletionApprovalController extends Controller
@@ -39,9 +40,6 @@ class ModuleCompletionApprovalController extends Controller
 
         // Gate on the task-based calculation, not a lesson/quiz split.
         $summary = app(ProgressService::class)->summary($user->id, $module->id);
-        $requiredAssignments = $module->assignment_submission_required
-            ? $module->courseAssignments()->with(['submissions' => fn ($query) => $query->where('learner_id', $user->id)])->get()
-            : collect();
 
         if ($summary['total_tasks'] === 0 && ! $module->assignment_submission_required) {
             return redirect()->back()->with('error', 'This module has no lessons or quizzes yet.');
@@ -56,20 +54,15 @@ class ModuleCompletionApprovalController extends Controller
             );
         }
 
-        if ($module->assignment_submission_required) {
-            if ($requiredAssignments->isEmpty()) {
-                return redirect()->back()->with('error', 'The instructor has enabled required assignments but has not published an assignment yet.');
-            }
+        $unfinishedAssignments = $module->unfinishedRequiredAssignmentTitles($user->id);
 
-            $unfinishedAssignments = $requiredAssignments->filter(function ($courseAssignment) {
-                $submission = $courseAssignment->submissions->first();
-                return ! $submission || $submission->result !== 'pass';
-            });
+        if ($unfinishedAssignments === null) {
+            return redirect()->back()->with('error', 'The instructor has enabled required assignments but has not published an assignment yet.');
+        }
 
-            if ($unfinishedAssignments->isNotEmpty()) {
-                return redirect()->back()->with('error', 'Pass all required assignments before requesting course completion: '
-                    . $unfinishedAssignments->pluck('title')->implode(', ') . '.');
-            }
+        if ($unfinishedAssignments !== []) {
+            return redirect()->back()->with('error', 'Pass all required assignments before requesting course completion: '
+                . implode(', ', $unfinishedAssignments) . '.');
         }
 
         $approval = ModuleCompletionApproval::firstOrNew([
@@ -92,47 +85,117 @@ class ModuleCompletionApprovalController extends Controller
         $approval->notes = null;
         $approval->save();
 
-        $assignment = AssignedModule::where('training_module_id', $module->id)
-            ->where('user_id', $user->id)
-            ->first();
-
-        $reviewer = $assignment
-            ? app(\App\Services\WorkflowNotificationService::class)->primaryCourseReviewer($assignment)
-            : $module->creator;
-
-        if ($reviewer) {
-            app(\App\Services\WorkflowNotificationService::class)->send(
-                $reviewer,
-                new \App\Notifications\ModuleCompletionApprovalRequestNotification($module, $user),
-            );
-        }
+        app(NotificationService::class)->moduleSubmitted($approval);
 
         return redirect()->back()->with('status', 'Module completion request submitted. Waiting for instructor approval.');
     }
 
     /**
-     * Show pending module completion approvals.
+     * Course completion requests, on the shared approval screen. Scoped to the
+     * courses the reviewer manages; admins see everything.
      */
     public function index(Request $request)
     {
-        $query = ModuleCompletionApproval::with(['module', 'learner'])
-            ->where('status', 'pending')
-            ->latest();
+        $user = $request->user();
+        $isAdmin = $user->hasRole('admin');
 
-        if ($search = $request->get('search')) {
-            $query->where(function ($q) use ($search) {
-                $q->whereHas('learner', function ($sub) use ($search) {
-                    $sub->where('name', 'like', "%{$search}%")
-                        ->orWhere('email', 'like', "%{$search}%");
-                })->orWhereHas('module', function ($sub) use ($search) {
-                    $sub->where('title', 'like', "%{$search}%");
+        $status = in_array($request->get('status'), ['pending', 'approved', 'rejected'], true)
+            ? $request->get('status')
+            : 'pending';
+
+        $search = trim((string) $request->get('search'));
+
+        $counts = [
+            'pending' => $this->scoped($user, $isAdmin)->where('status', 'pending')->count(),
+            'approved' => $this->scoped($user, $isAdmin)->where('status', 'approved')->count(),
+            'rejected' => $this->scoped($user, $isAdmin)->where('status', 'rejected')->count(),
+            'this_week' => $this->scoped($user, $isAdmin)->where('approved_at', '>=', now()->startOfWeek())->count(),
+        ];
+
+        $approvals = $this->scoped($user, $isAdmin)
+            ->with(['module.category', 'learner.department', 'approver'])
+            ->where('status', $status)
+            ->when($search !== '', function ($query) use ($search) {
+                $query->where(function ($matching) use ($search) {
+                    $matching->whereHas('learner', function ($learner) use ($search) {
+                        $learner->where('name', 'like', "%{$search}%")
+                            ->orWhere('email', 'like', "%{$search}%");
+                    })->orWhereHas('module', fn ($module) => $module->where('title', 'like', "%{$search}%"));
                 });
-            });
+            })
+            ->latest('created_at')
+            ->paginate(15)
+            ->appends(['status' => $status, 'search' => $search ?: null]);
+
+        $items = $approvals->through(function (ModuleCompletionApproval $approval) use ($isAdmin) {
+            $isPending = $approval->status === 'pending';
+            $progress = \App\Models\ModuleProgress::where('training_module_id', $approval->training_module_id)
+                ->where('user_id', $approval->user_id)
+                ->first();
+
+            return [
+                'name' => $approval->learner?->name ?? __('Removed learner'),
+                'kind' => __('Course completion'),
+                'target' => $approval->module?->title ?? __('Course removed'),
+                'source' => $approval->module?->category?->name,
+                'detail' => $progress
+                    ? __(':value% of the course completed', ['value' => rtrim(rtrim(number_format((float) $progress->percentage, 1), '0'), '.')])
+                    : null,
+                'meta' => [
+                    ['label' => __('Requested'), 'value' => $approval->created_at?->format('j M Y, H:i')],
+                    ['label' => __('Department'), 'value' => $approval->learner?->department?->name ?? __('—')],
+                ],
+                'warning' => null,
+                'status' => $approval->status,
+                'decided_at' => $approval->approved_at,
+                'decided_by' => $approval->approver?->name,
+                'reason' => $approval->notes,
+                'approve' => $isPending ? ['url' => route('module-approvals.approve', $approval), 'method' => 'PATCH'] : null,
+                'reject' => $isPending ? ['url' => route('module-approvals.reject', $approval), 'method' => 'PATCH'] : null,
+                'approve_fields' => $isPending
+                    ? [[
+                        'name' => 'valid_until',
+                        'label' => __('Certificate valid until (optional)'),
+                        'type' => 'date',
+                    ]]
+                    : [],
+            ];
+        });
+
+        return view('approvals.index', [
+            'pageTitle' => __('Completion approvals'),
+            'pageSubtitle' => $isAdmin
+                ? __('Learners who finished every task and are waiting for a sign-off.')
+                : __('Sign-offs waiting on the courses you manage.'),
+            'eyebrow' => __('Approvals'),
+            'routeName' => 'module-approvals.index',
+            'status' => $status,
+            'search' => $search,
+            'counts' => $counts,
+            'items' => $items,
+            'canDecide' => true,
+            'emptyTitle' => $status === 'pending' ? __('Nothing waiting for sign-off') : __('Nothing here'),
+            'emptyHint' => $status === 'pending'
+                ? __('Completion requests appear here once a learner finishes every task.')
+                : __('Past decisions stay here as history.'),
+        ]);
+    }
+
+    /**
+     * Admin sees every course; a reviewer only the ones they manage.
+     */
+    private function scoped($user, bool $isAdmin)
+    {
+        $query = ModuleCompletionApproval::query();
+
+        if (! $isAdmin) {
+            $query->whereIn(
+                'training_module_id',
+                app(\App\Services\InstructorInsightsService::class)->managedModuleIds($user)
+            );
         }
 
-        $approvals = $query->paginate(20)->appends(['search' => $search ?? null]);
-
-        return view('module_approvals.index', compact('approvals'));
+        return $query;
     }
 
     /**
@@ -140,6 +203,8 @@ class ModuleCompletionApprovalController extends Controller
      */
     public function approve(Request $request, ModuleCompletionApproval $approval)
     {
+        $this->authorizeReviewer($request, $approval);
+
         if ($approval->status !== 'pending') {
             return redirect()->back()->with('status', 'This approval request has already been processed.');
         }
@@ -176,11 +241,7 @@ class ModuleCompletionApprovalController extends Controller
             filled($data['valid_until'] ?? null) ? \Illuminate\Support\Carbon::parse($data['valid_until']) : null,
         );
 
-        app(\App\Services\WorkflowNotificationService::class)->send($learner, new WorkflowNotification(
-            type: 'module_approved',
-            message: "Your completion of '{$module->title}' was approved. Your certificate is ready.",
-            url: route('certificates.index'),
-        ));
+        app(NotificationService::class)->moduleDecided($approval);
 
         return redirect()->back()->with('status', 'Module completion approved and certificate issued.');
     }
@@ -191,6 +252,8 @@ class ModuleCompletionApprovalController extends Controller
      */
     public function reject(Request $request, ModuleCompletionApproval $approval)
     {
+        $this->authorizeReviewer($request, $approval);
+
         if ($approval->status !== 'pending') {
             return redirect()->back()->with('status', 'This approval request has already been processed.');
         }
@@ -208,12 +271,26 @@ class ModuleCompletionApprovalController extends Controller
             'notes' => $data['reason'],
         ]);
 
-        app(\App\Services\WorkflowNotificationService::class)->send($approval->learner, new WorkflowNotification(
-            type: 'module_rejected',
-            message: "Your completion of '{$approval->module->title}' was not approved: {$data['reason']}",
-            url: route('modules.show', $approval->module),
-        ));
+        app(NotificationService::class)->moduleDecided($approval);
 
         return redirect()->back()->with('status', 'Module completion request rejected. The learner has been notified.');
+    }
+
+    /**
+     * A reviewer may only decide on courses they manage unless they are an admin.
+     */
+    private function authorizeReviewer(Request $request, ModuleCompletionApproval $approval): void
+    {
+        $user = $request->user();
+
+        if ($user->hasRole('admin')) {
+            return;
+        }
+
+        abort_unless(
+            in_array((int) $approval->training_module_id, app(\App\Services\InstructorInsightsService::class)->managedModuleIds($user), true),
+            403,
+            'You are not assigned to review this course.'
+        );
     }
 }

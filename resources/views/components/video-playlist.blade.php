@@ -27,7 +27,17 @@
             <div class="lg:col-span-2">
                 <div class="relative bg-black rounded-lg overflow-hidden aspect-video">
                     <video x-ref="player" class="w-full h-full bg-black" controls preload="metadata" playsinline
-                           @ended="onEnded()"></video>
+                           @ended="onEnded()" x-on:error="failed = true" @loadeddata="failed = false"></video>
+
+                    <div x-show="failed" x-cloak style="display: none;"
+                         class="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-gray-950/95 p-6 text-center text-white">
+                        <p class="font-semibold">{{ __('This video could not be played') }}</p>
+                        <p class="max-w-md text-sm text-gray-300">{{ __('Use MP4 (H.264 video with AAC audio) or WebM. Older AVI, WMV and some MOV files are not supported by browsers.') }}</p>
+                        <template x-if="current">
+                            <a :href="current.url" target="_blank" rel="noopener noreferrer"
+                               class="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium hover:bg-indigo-500">{{ __('Open video file') }}</a>
+                        </template>
+                    </div>
 
                     {{-- Shown once the current video reaches the end --}}
                     <div x-show="finished" x-cloak style="display: none;" x-transition.opacity
@@ -105,6 +115,7 @@
                         items: items,
                         index: 0,
                         finished: false,
+                        failed: false,
                         watched: [],
 
                         get current() {
@@ -123,6 +134,7 @@
                             }
 
                             this.finished = false;
+                            this.failed = false;
                             player.src = this.current.url;
                             player.load();
 

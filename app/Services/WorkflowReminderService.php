@@ -17,7 +17,7 @@ use Illuminate\Support\Facades\DB;
 
 class WorkflowReminderService
 {
-    public function __construct(private WorkflowNotificationService $notifications)
+    public function __construct(private NotificationService $notifications)
     {
     }
 

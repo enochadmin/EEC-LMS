@@ -6,6 +6,7 @@ use App\Models\Question;
 use App\Models\QuestionOption;
 use App\Models\Quiz;
 use App\Models\UserAnswer;
+use App\Support\ModuleAccess;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Schema;
 
@@ -26,6 +27,8 @@ class QuestionController extends Controller
 
     public function store(Request $request, Quiz $quiz)
     {
+        abort_unless(ModuleAccess::canManage($request->user(), $quiz->module), 403);
+
         $data = $request->validate([
             'question' => ['required', 'string', 'max:2000'],
             'points' => ['required', 'integer', 'min:0'],
@@ -62,6 +65,8 @@ class QuestionController extends Controller
     public function destroy(Question $question)
     {
         $quiz = $question->quiz;
+        abort_unless(ModuleAccess::canManage(request()->user(), $quiz->module), 403);
+
         $question->options()->delete();
         $question->delete();
 
@@ -77,9 +82,12 @@ class QuestionController extends Controller
         if (!$user->hasRole('instructor') && !$user->hasRole('admin') && !$user->can('manage quizzes')) {
             abort(403);
         }
+        abort_unless(ModuleAccess::canManage($user, $answer->question->quiz->module), 403);
+
+        $maxPoints = max(0, (int) $answer->question->points);
 
         $data = $request->validate([
-            'points_awarded' => ['required', 'integer', 'min:0'],
+            'points_awarded' => ['required', 'integer', 'min:0', 'max:' . $maxPoints],
         ]);
 
         // Only update grading columns if they exist in the table
@@ -91,6 +99,11 @@ class QuestionController extends Controller
         }
         $answer->save();
 
-        return redirect()->back()->with('status', 'Answer graded.');
+        app(\App\Services\QuizAttemptService::class)->syncAfterManualGrade(
+            $answer->question->quiz,
+            $answer->user
+        );
+
+        return redirect()->back()->with('status', 'Answer graded and quiz attempt updated.');
     }
 }

@@ -118,11 +118,13 @@ class QuizAttemptService
     /**
      * Close a sitting and store its result.
      */
-    public function finish(QuizAttempt $attempt, float $score, bool $passed): QuizAttempt
+    public function finish(QuizAttempt $attempt, float $score, bool $passed, bool $pendingReview = false): QuizAttempt
     {
+        $status = $pendingReview ? 'pending_review' : ($passed ? 'passed' : 'failed');
+
         $attempt->update([
             'score' => $score,
-            'status' => $passed ? 'passed' : 'failed',
+            'status' => $status,
             'submitted_at' => now(),
         ]);
 
@@ -146,5 +148,90 @@ class QuizAttemptService
         }
 
         return $quiz;
+    }
+
+    /**
+     * Evaluate a learner's current quiz score across both auto-graded MCQ
+     * questions and manually graded short-answer questions.
+     *
+     * @return array{percentage: float, passed: bool, pending_grading_points: int}
+     */
+    public function evaluateScore(Quiz $quiz, User $user): array
+    {
+        $quiz->loadMissing('questions.options');
+
+        $questionIds = $quiz->questions->pluck('id');
+        $answers = \App\Models\UserAnswer::where('user_id', $user->id)
+            ->whereIn('question_id', $questionIds)
+            ->get()
+            ->keyBy('question_id');
+
+        $totalPoints = 0;
+        $earnedPoints = 0;
+        $pendingGradingPoints = 0;
+
+        foreach ($quiz->questions as $question) {
+            $points = max(0, (int) $question->points);
+            $totalPoints += $points;
+            $answer = $answers->get($question->id);
+
+            if ($question->options->count() > 0) {
+                $correctOption = $question->options->firstWhere('is_correct', true);
+                if ($correctOption && $answer && $answer->selected_option_id !== null
+                    && (int) $answer->selected_option_id === (int) $correctOption->id) {
+                    $earnedPoints += $points;
+                }
+            } elseif ($answer && $answer->is_graded) {
+                $earnedPoints += min(max(0, (int) ($answer->points_awarded ?? 0)), $points);
+            } else {
+                $pendingGradingPoints += $points;
+            }
+        }
+
+        $percentage = $totalPoints > 0
+            ? round(($earnedPoints / $totalPoints) * 100, 1)
+            : ($pendingGradingPoints > 0 ? 0.0 : 100.0);
+
+        $passed = $pendingGradingPoints === 0 && $percentage >= $quiz->passing_score;
+
+        return [
+            'percentage' => $percentage,
+            'passed' => $passed,
+            'pending_grading_points' => $pendingGradingPoints,
+        ];
+    }
+
+    /**
+     * Recompute the learner's latest submitted attempt after a short-answer
+     * question is manually graded, and sync course progress.
+     */
+    public function syncAfterManualGrade(Quiz $quiz, User $user): ?QuizAttempt
+    {
+        $evaluation = $this->evaluateScore($quiz, $user);
+
+        $attempt = QuizAttempt::where('user_id', $user->id)
+            ->where('quiz_id', $quiz->id)
+            ->whereNotNull('submitted_at')
+            ->latest('submitted_at')
+            ->latest('id')
+            ->first();
+
+        $pendingReview = $evaluation['pending_grading_points'] > 0;
+        $status = $pendingReview ? 'pending_review' : ($evaluation['passed'] ? 'passed' : 'failed');
+
+        if (! $attempt) {
+            $attempt = $this->openAttempt($quiz, $user) ?? $this->start($quiz, $user);
+            $attempt = $this->finish($attempt, $evaluation['percentage'], $evaluation['passed'], $pendingReview);
+        } else {
+            $attempt->update([
+                'score' => $evaluation['percentage'],
+                'status' => $status,
+            ]);
+            $attempt->refresh();
+        }
+
+        app(ProgressService::class)->recalculate($user->id, $quiz->training_module_id);
+
+        return $attempt;
     }
 }

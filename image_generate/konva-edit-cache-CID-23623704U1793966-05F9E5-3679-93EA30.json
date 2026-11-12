@@ -1,0 +1,8 @@
+{
+  "version": 3,
+  "document": {
+    "name": "Integrate Admin Dashboard with LMS",
+    "protocolJson": "{\"assets\":[],\"page\":{\"id\":\"page_fMF4X3OGH0p\",\"type\":\"page\",\"v\":\"3.0.14\",\"layers\":[{\"visible\":true,\"opacity\":1,\"angle\":0,\"scaleX\":1,\"scaleY\":1,\"flipX\":false,\"flipY\":false,\"type\":\"image\",\"lockAspectRatio\":true,\"strokeColor\":{\"type\":\"solid\",\"colors\":[\"#000000\"]},\"strokeWidth\":1,\"paintFirst\":\"fill\",\"strokeEnabled\":false,\"shadow\":{\"offsetX\":0,\"offsetY\":4,\"blur\":4,\"color\":\"#00000040\",\"enabled\":false},\"id\":\"0hwdlbyiDGn\",\"src\":\"https://sc02.alicdn.com/kf/Aa36be2e7801c4860931dded5ddab8b3ec.png\",\"imageWidth\":1568,\"imageHeight\":980,\"width\":1568,\"height\":980,\"left\":494.16666666666663,\"top\":589.1666666666666,\"name\":\"Image 1\"}],\"backgroundColor\":{\"colors\":[\"#F1F4F8\"],\"type\":\"solid\"},\"rulerInfo\":{\"visible\":false,\"horizontal\":[],\"vertical\":[],\"locked\":false}},\"loadingLayers\":[]}"
+  },
+  "updatedAt": 1794051851065
+}

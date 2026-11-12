@@ -53,7 +53,7 @@
                         </p>
 
                         <div class="space-y-4">
-                            <x-media-uploads name="video_files" kind="video" accept=".mp4,.mov,.avi,.wmv,.webm"
+                            <x-media-uploads name="video_files" kind="video" accept=".mp4,.webm"
                                 :label="__('Videos')"
                                 :hint="__('Add the videos in the order they should be watched. Up to 30MB each; one save can carry about :limit in total.', ['limit' => ini_get('post_max_size')])"
                                 :existing="$lesson->videos()"

@@ -137,11 +137,14 @@ Route::get('/reports/export', [ReportController::class, 'export'])->name('report
     Route::get('modules/create/template/download', [ModuleTemplateController::class, 'downloadTemplate'])->name('modules.create.template.download');
     Route::post('modules/create/template', [ModuleTemplateController::class, 'store'])->name('modules.create.template.store');
     Route::get('discover', [DiscoverController::class, 'index'])->name('discover.index');
+    Route::get('discover/{module}', [DiscoverController::class, 'show'])->name('discover.show');
 
     Route::resource('modules', TrainingModuleController::class);
     Route::post('modules/{module}/publish', [TrainingModuleController::class, 'publish'])
         ->middleware('permission:manage modules')
         ->name('modules.publish');
+    Route::get('assignments', [AssignmentController::class, 'overview'])->name('assignments.overview');
+
     Route::get('modules/{module}/assign', [AssignmentController::class, 'index'])
         ->middleware('permission:assign modules')
         ->name('modules.assign.index');
@@ -262,6 +265,12 @@ Route::get('/reports/export', [ReportController::class, 'export'])->name('report
     Route::patch('retake-requests/{retakeRequest}', [App\Http\Controllers\RetakeRequestController::class, 'update'])
         ->middleware('permission:assign modules|manage users')
         ->name('retake-requests.update');
+    Route::patch('retake-requests/{retakeRequest}/approve', [App\Http\Controllers\RetakeRequestController::class, 'approve'])
+        ->middleware('permission:assign modules|manage users')
+        ->name('retake-requests.approve');
+    Route::patch('retake-requests/{retakeRequest}/reject', [App\Http\Controllers\RetakeRequestController::class, 'reject'])
+        ->middleware('permission:assign modules|manage users')
+        ->name('retake-requests.reject');
 
     // Module completion approvals
     Route::get('module-approvals', [ModuleCompletionApprovalController::class, 'index'])
@@ -275,8 +284,28 @@ Route::get('/reports/export', [ReportController::class, 'export'])->name('report
     Route::get('lesson-approvals', [App\Http\Controllers\LessonCompletionController::class, 'index'])
         ->middleware('permission:assign modules|manage users|manage modules|issue certificates')
         ->name('lesson-approvals.index');
+    Route::get('lesson-approvals/{completion}', [App\Http\Controllers\LessonCompletionController::class, 'show'])
+        ->middleware('permission:assign modules|manage users|manage modules|issue certificates')
+        ->name('lesson-approvals.show');
     Route::patch('lesson-completions/{completion}/approve', [App\Http\Controllers\LessonCompletionController::class, 'approve'])->name('lesson-completions.approve');
     Route::patch('lesson-completions/{completion}/reject', [App\Http\Controllers\LessonCompletionController::class, 'reject'])->name('lesson-completions.reject');
+
+    // Quiz Approvals & Anytime Learner Quiz Results
+    Route::get('quiz-approvals', [App\Http\Controllers\QuizApprovalController::class, 'index'])
+        ->name('quiz-approvals.index');
+    Route::get('quiz-approvals/{attempt}', [App\Http\Controllers\QuizApprovalController::class, 'show'])
+        ->name('quiz-approvals.show');
+    Route::patch('quiz-approvals/{attempt}/approve', [App\Http\Controllers\QuizApprovalController::class, 'approve'])
+        ->name('quiz-approvals.approve');
+    Route::patch('quiz-approvals/{attempt}/reject', [App\Http\Controllers\QuizApprovalController::class, 'reject'])
+        ->name('quiz-approvals.reject');
+
+    // Automated lesson time session tracking & analytics
+    Route::post('api/lesson-sessions/ping', [App\Http\Controllers\LessonTimeSessionController::class, 'ping'])
+        ->name('api.lesson-sessions.ping');
+    Route::get('modules/{module}/time-analytics', [App\Http\Controllers\LessonTimeSessionController::class, 'moduleSummary'])
+        ->middleware('permission:assign modules|manage users|manage modules|issue certificates')
+        ->name('modules.time-analytics');
 
     // Notifications
     Route::get('notifications', [App\Http\Controllers\NotificationController::class, 'index'])->name('notifications.index');

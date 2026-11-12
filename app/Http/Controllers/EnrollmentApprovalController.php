@@ -6,6 +6,7 @@ use App\Models\AssignedModule;
 use App\Models\EnrollmentRequest;
 use App\Models\TrainingModule;
 use App\Services\PrerequisiteService;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
 
 class EnrollmentApprovalController extends Controller
@@ -24,52 +25,94 @@ class EnrollmentApprovalController extends Controller
     }
 
     /**
-     * List pending enrollment approval requests for the current approver.
+     * Course enrolment requests, on the shared approval screen.
      */
     public function index(Request $request)
     {
         $user = $request->user();
         $isAdmin = $user->hasRole('admin');
 
-        $query = EnrollmentRequest::with(['user', 'module.creator'])
-            ->where('status', 'pending')
-            ->latest();
+        $status = in_array($request->get('status'), ['pending', 'approved', 'rejected'], true)
+            ? $request->get('status')
+            : 'pending';
 
-        if (! $isAdmin) {
-            // Course creators and instructors assigned to the course review it.
-            $query->whereHas('module', function ($q) use ($user) {
-                $q->where('created_by', $user->id)
-                    ->orWhereHas('advisors', fn ($advisorQuery) => $advisorQuery->where('users.id', $user->id));
-            });
-        }
+        $search = trim((string) $request->get('search'));
 
-        if ($search = $request->get('search')) {
-            $query->where(function ($q) use ($search) {
-                $q->whereHas('user', function ($uq) use ($search) {
-                    $uq->where('name', 'like', "%{$search}%")
-                        ->orWhere('email', 'like', "%{$search}%");
-                })->orWhereHas('module', function ($mq) use ($search) {
-                    $mq->where('title', 'like', "%{$search}%");
+        $counts = [
+            'pending' => $this->scoped($user, $isAdmin)->where('status', 'pending')->count(),
+            'approved' => $this->scoped($user, $isAdmin)->where('status', 'approved')->count(),
+            'rejected' => $this->scoped($user, $isAdmin)->where('status', 'rejected')->count(),
+            'this_week' => $this->scoped($user, $isAdmin)->where('decided_at', '>=', now()->startOfWeek())->count(),
+        ];
+
+        $requests = $this->scoped($user, $isAdmin)
+            ->with(['user.department', 'module.category', 'decider'])
+            ->where('status', $status)
+            ->when($search !== '', function (Builder $query) use ($search) {
+                $query->where(function (Builder $matching) use ($search) {
+                    $matching->whereHas('user', function ($learner) use ($search) {
+                        $learner->where('name', 'like', "%{$search}%")
+                            ->orWhere('email', 'like', "%{$search}%");
+                    })->orWhereHas('module', fn ($module) => $module->where('title', 'like', "%{$search}%"));
                 });
-            });
-        }
+            })
+            ->latest('created_at')
+            ->paginate(15)
+            ->appends(['status' => $status, 'search' => $search ?: null]);
 
-        $requests = $query->paginate(20)->appends(['search' => $search ?? null]);
-
-        // Show the approver, up front, which requests cannot be approved yet
-        // because the learner has not finished the prerequisite course.
+        // Flag requests that cannot be approved yet, before the reviewer clicks.
         $prerequisites = app(PrerequisiteService::class);
         $missingPrerequisites = $requests->getCollection()
-            ->mapWithKeys(function (EnrollmentRequest $requestItem) use ($prerequisites) {
-                // A deleted module or user leaves nothing to check.
-                return [
-                    $requestItem->id => ($requestItem->user && $requestItem->module)
-                        ? $prerequisites->missingFor($requestItem->user, $requestItem->module)
-                        : collect(),
-                ];
-            });
+            ->mapWithKeys(fn (EnrollmentRequest $row) => [
+                $row->id => ($row->user && $row->module)
+                    ? $prerequisites->missingFor($row->user, $row->module)
+                    : collect(),
+            ]);
 
-        return view('enrollment_approvals.index', compact('requests', 'isAdmin', 'missingPrerequisites'));
+        $items = $requests->through(function (EnrollmentRequest $row) use ($missingPrerequisites) {
+            $missing = $missingPrerequisites[$row->id] ?? collect();
+            $isPending = $row->status === 'pending';
+
+            return [
+                'name' => $row->user?->name ?? __('Removed learner'),
+                'kind' => __('Enrolment'),
+                'target' => $row->module?->title ?? __('Course removed'),
+                'source' => $row->module?->category?->name,
+                'detail' => $row->user?->email,
+                'meta' => [
+                    ['label' => __('Requested'), 'value' => $row->created_at?->format('j M Y, H:i')],
+                    ['label' => __('Department'), 'value' => $row->user?->department?->name ?? __('—')],
+                ],
+                'warning' => $missing->isNotEmpty()
+                    ? __('Prerequisite missing: :list', ['list' => $missing->pluck('title')->implode(', ')])
+                    : null,
+                'status' => $row->status,
+                'decided_at' => $row->decided_at,
+                'decided_by' => $row->decider?->name,
+                'reason' => $row->decision_reason,
+                'approve' => $isPending ? ['url' => route('enrollment-approvals.approve', $row), 'method' => 'PATCH'] : null,
+                'reject' => $isPending ? ['url' => route('enrollment-approvals.reject', $row), 'method' => 'DELETE'] : null,
+                'approve_fields' => [],
+            ];
+        });
+
+        return view('approvals.index', [
+            'pageTitle' => __('Enrolment approvals'),
+            'pageSubtitle' => $isAdmin
+                ? __('Every course request across the institute, with who decided what and when.')
+                : __('Requests for the courses you own or advise.'),
+            'eyebrow' => __('Approvals'),
+            'routeName' => 'enrollment-approvals.index',
+            'status' => $status,
+            'search' => $search,
+            'counts' => $counts,
+            'items' => $items,
+            'canDecide' => true,
+            'emptyTitle' => $status === 'pending' ? __('No requests waiting') : __('Nothing here'),
+            'emptyHint' => $status === 'pending'
+                ? __('New enrolment requests will appear here.')
+                : __('Decided requests are kept for reference.'),
+        ]);
     }
 
     /**
@@ -92,14 +135,20 @@ class EnrollmentApprovalController extends Controller
         $missing = $prerequisites->missingFor($enrollmentRequest->user, $module);
 
         if ($missing->isNotEmpty()) {
-            $enrollmentRequest->update(['status' => 'rejected']);
+            $enrollmentRequest->update([
+                'status' => 'rejected',
+                'decided_by' => $user->id,
+                'decided_at' => now(),
+                'decision_reason' => $prerequisites->blockMessage($missing),
+            ]);
 
-            app(\App\Services\WorkflowNotificationService::class)->send($enrollmentRequest->user, new \App\Notifications\WorkflowNotification(
-                type: 'enrollment_rejected',
-                message: "Your enrollment in '{$module->title}' was declined: "
-                    . $prerequisites->blockMessage($missing),
-                url: route('discover.index'),
-            ));
+            app(\App\Services\NotificationService::class)->enrollmentDecided(
+                $module,
+                $enrollmentRequest->user,
+                false,
+                null,
+                $prerequisites->blockMessage($missing),
+            );
 
             return redirect()->back()->with('error', $prerequisites->blockMessage($missing) . ' The request was declined.');
         }
@@ -120,19 +169,21 @@ class EnrollmentApprovalController extends Controller
         // Initialise progress from the module's task list.
         app(\App\Services\ProgressService::class)->recalculate($assignment->user_id, $module->id);
 
-        app(\App\Services\WorkflowNotificationService::class)->send($assignment->user, new \App\Notifications\WorkflowNotification(
-            type: 'enrollment_approved',
-            message: "Your enrollment in '{$module->title}' was approved.",
-            url: route('modules.show', $module),
-        ));
+        $enrollmentRequest->update([
+            'status' => 'approved',
+            'decided_by' => $user->id,
+            'decided_at' => now(),
+            'decision_reason' => null,
+        ]);
 
-        $enrollmentRequest->update(['status' => 'approved']);
+        app(\App\Services\NotificationService::class)->enrollmentDecided($module, $assignment->user, true, $assignment);
 
         return redirect()->back()->with('status', 'Enrollment request approved.');
     }
 
     /**
-     * Reject a pending enrollment.
+     * Reject a pending enrollment. The reason is kept on the row so the learner
+     * (and an admin later) can see why.
      */
     public function reject(Request $request, EnrollmentRequest $enrollmentRequest)
     {
@@ -142,9 +193,42 @@ class EnrollmentApprovalController extends Controller
             return redirect()->back()->with('status', 'This enrollment request has already been processed.');
         }
 
-        $enrollmentRequest->update(['status' => 'rejected']);
+        $data = $request->validate([
+            'reason' => ['required', 'string', 'max:1000'],
+        ], [
+            'reason.required' => 'Give the learner a reason so they know what to fix.',
+        ]);
+
+        $enrollmentRequest->update([
+            'status' => 'rejected',
+            'decided_by' => $request->user()->id,
+            'decided_at' => now(),
+            'decision_reason' => $data['reason'],
+        ]);
+
+        app(\App\Services\NotificationService::class)->enrollmentDecided(
+            $enrollmentRequest->module,
+            $enrollmentRequest->user,
+            false,
+            null,
+            $data['reason'],
+        );
 
         return redirect()->back()->with('status', 'Enrollment request rejected.');
+    }
+
+    /**
+     * Admins review everything; everyone else only the courses they own or advise.
+     */
+    private function scoped($user, bool $isAdmin): Builder
+    {
+        return EnrollmentRequest::query()
+            ->when(! $isAdmin, function (Builder $query) use ($user) {
+                $query->whereHas('module', function ($module) use ($user) {
+                    $module->where('created_by', $user->id)
+                        ->orWhereHas('advisors', fn ($advisor) => $advisor->where('users.id', $user->id));
+                });
+            });
     }
 
     private function authorizeReviewer(Request $request, EnrollmentRequest $enrollmentRequest): void
@@ -165,5 +249,3 @@ class EnrollmentApprovalController extends Controller
         );
     }
 }
-
-

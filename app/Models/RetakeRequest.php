@@ -16,6 +16,7 @@ class RetakeRequest extends Model
         'requestable_id',
         'reason',
         'status',
+        'decision_reason',
         'approved_by',
         'approved_at',
     ];

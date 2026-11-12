@@ -1,0 +1,3595 @@
+﻿
+===== UserController.php =====
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\User;
+use App\Models\UserHasRole;
+use App\Models\Department;
+use App\Services\PrerequisiteService;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Password;
+use Illuminate\Support\Facades\Storage;
+use Spatie\Permission\Models\Role;
+
+class UserController extends Controller
+{
+    public function __construct()
+    {
+        $this->middleware('permission:manage users')->except(['enroll', 'myProgress', 'myEnrollments']);
+    }
+
+    public function index(Request $request)
+    {
+        $query = User::with('roles')->orderBy('name');
+        
+        if ($search = $request->get('search')) {
+            $query->where(function($q) use ($search) {
+                $q->where('name', 'like', "%{$search}%")
+                  ->orWhere('email', 'like', "%{$search}%");
+            });
+        }
+
+        if ($roleFilter = $request->get('role')) {
+            $query->whereHas('roles', function ($q) use ($roleFilter) {
+                $q->where('name', $roleFilter);
+            });
+        }
+        
+        $users = $query->paginate(15)->appends(['search' => $search]);
+
+        return view('users.index', compact('users'));
+    }
+
+    /**
+     * Download a template file for bulk user import.
+     *
+     * The file lives in public/templates so it can be updated
+     * without changing application code. It is a CSV that opens
+     * directly in Excel.
+     */
+    public function downloadTemplate(?string $extension = null)
+    {
+        // Normalize requested extension if present
+        $extension = $extension ? strtolower(ltrim($extension, '.')) : null;
+
+        // Prefer explicit extension if provided
+        if ($extension === 'xls' || $extension === 'xlsx') {
+            $xlsPath = public_path('templates/users_template.' . $extension);
+            if (file_exists($xlsPath)) {
+                return response()->download($xlsPath, 'users_template.' . $extension);
+            }
+        }
+
+        $path = public_path('templates/users_template.csv');
+
+        // Fallback to the .xls version if needed
+        if (! file_exists($path)) {
+            $xlsPath = public_path('templates/users_template.xls');
+            if (file_exists($xlsPath)) {
+                return response()->download($xlsPath, 'users_template.xls');
+            }
+        } else {
+            return response()->download($path, 'users_template.csv', [
+                'Content-Type' => 'text/csv',
+            ]);
+        }
+
+        // As a last resort, keep the old streamed CSV so the feature still works
+        $headers = [
+            'Content-Type' => 'text/csv',
+            'Content-Disposition' => 'attachment; filename="users_template.csv"',
+        ];
+
+        $callback = function () {
+            $handle = fopen('php://output', 'w');
+            // Add BOM for Excel compatibility
+            fputs($handle, "\xEF\xBB\xBF");
+            fputcsv($handle, ['employee_id', 'first_name', 'last_name', 'email', 'role', 'department']);
+            fputcsv($handle, ['EMP001', 'John', 'Doe', 'john.doe@example.com', 'learner', 'IT']);
+            fputcsv($handle, ['EMP002', 'Jane', 'Smith', 'jane.smith@example.com', 'instructor', 'HR']);
+            fclose($handle);
+        };
+
+        return response()->stream($callback, 200, $headers);
+    }
+
+    /**
+     * Import users from uploaded CSV/XLS file.
+     */
+    public function import(Request $request)
+    {
+        $request->validate([
+            'file' => ['required', 'file', 'mimes:csv,txt,xls,xlsx']
+        ]);
+
+        $file = $request->file('file');
+        $path = $file->getRealPath();
+
+        // Try to open as CSV - many Excel clients will save .xls as CSV compatible
+        if (($handle = fopen($path, 'r')) === false) {
+            return redirect()->back()->with('error', 'Unable to read uploaded file.');
+        }
+
+        $header = fgetcsv($handle);
+        if (!$header) {
+            fclose($handle);
+            return redirect()->back()->with('error', 'Uploaded file appears empty or malformed.');
+        }
+
+        // normalize headers
+        $cols = array_map(function ($c) { return trim(strtolower($c)); }, $header);
+
+        $required = ['employee_id','first_name','last_name','email','role','department'];
+        foreach ($required as $col) {
+            if (!in_array($col, $cols)) {
+                fclose($handle);
+                return redirect()->back()->with('error', "Missing required column: {$col}. Please use the template.");
+            }
+        }
+
+        $created = 0; $updated = 0; $rows = 0; $errors = [];
+
+        while (($row = fgetcsv($handle)) !== false) {
+            $rows++;
+            $data = array_combine($cols, $row);
+            if (!$data) { continue; }
+
+            $email = trim($data['email'] ?? '');
+            if (empty($email) || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+                $errors[] = "Row {$rows}: invalid email.";
+                continue;
+            }
+
+            $employeeId = trim($data['employee_id'] ?? null);
+            $first = trim($data['first_name'] ?? '');
+            $last = trim($data['last_name'] ?? '');
+            $roleName = trim(strtolower($data['role'] ?? 'learner'));
+            $deptName = trim($data['department'] ?? null);
+
+            // find or create department
+            $departmentId = null;
+            if (!empty($deptName)) {
+                $department = Department::firstOrCreate(['name' => $deptName]);
+                $departmentId = $department->id;
+            }
+
+            // find existing by email
+            $user = User::where('email', $email)->first();
+            if (!$user) {
+                $user = User::create([
+                    'employee_id' => $employeeId,
+                    'first_name' => $first,
+                    'last_name' => $last,
+                    'name' => trim($first . ' ' . $last),
+                    'email' => $email,
+                    'password' => null,
+                    'department_id' => $departmentId,
+                ]);
+                $created++;
+
+                // send password reset link so user can set password (best-effort)
+                try {
+                    Password::sendResetLink(['email' => $email]);
+                } catch (\Throwable $e) {
+                    // ignore; mail may not be configured
+                }
+            } else {
+                $user->update([
+                    'employee_id' => $employeeId,
+                    'first_name' => $first,
+                    'last_name' => $last,
+                    'name' => trim($first . ' ' . $last),
+                    'department_id' => $departmentId,
+                ]);
+                $updated++;
+            }
+
+            // assign role if exists
+            try {
+                $user->syncRoles([$roleName]);
+                // maintain user_has_role table
+                $role = \Spatie\Permission\Models\Role::where('name', $roleName)->first();
+                if ($role) {
+                    \App\Models\UserHasRole::updateOrCreate(
+                        ['user_id' => $user->id],
+                        ['role_id' => $role->id]
+                    );
+                }
+            } catch (\Throwable $e) {
+                // skip role assignment errors
+            }
+        }
+
+        fclose($handle);
+
+        $msg = "Import finished. Created: {$created}, Updated: {$updated}, Rows processed: {$rows}.";
+        if (count($errors)) {
+            $msg .= ' Some rows had errors: ' . implode(' | ', array_slice($errors, 0, 5));
+        }
+
+        return redirect()->back()->with('status', $msg);
+    }
+
+    public function create()
+    {
+        $roles = Role::whereIn('name', ['learner', 'instructor'])->get();
+        $departments = Department::orderBy('name')->get();
+        return view('users.create', compact('roles', 'departments'));
+    }
+
+    public function store(Request $request)
+    {
+        $data = $request->validate([
+            'first_name' => ['required', 'string', 'max:255'],
+            'last_name' => ['required', 'string', 'max:255'],
+            'email' => ['required', 'string', 'email', 'max:255', 'unique:users'],
+            'password' => ['required', 'string', 'min:8', 'confirmed'],
+            'role' => ['required', 'exists:roles,name'],
+            'department_id' => ['nullable', 'exists:departments,id'],
+            'job_title' => ['nullable', 'string', 'max:120'],
+            'phone' => ['nullable', 'string', 'max:32'],
+            'office_location' => ['nullable', 'string', 'max:120'],
+            'employment_type' => ['nullable', 'string', 'max:32'],
+            'hire_date' => ['nullable', 'date'],
+            'manager_id' => ['nullable', 'exists:users,id'],
+        ]);
+
+        // Always generate a unique employee ID automatically (E00001, E00002, ...)
+        $employeeId = User::generateEmployeeId();
+
+        $user = User::create([
+            'employee_id' => $employeeId,
+            'first_name' => $data['first_name'],
+            'last_name' => $data['last_name'],
+            'name' => trim($data['first_name'] . ' ' . $data['last_name']),
+            'email' => $data['email'],
+            'password' => Hash::make($data['password']),
+            'department_id' => $data['department_id'] ?? null,
+            'job_title' => $data['job_title'] ?? null,
+            'phone' => $data['phone'] ?? null,
+            'office_location' => $data['office_location'] ?? null,
+            'employment_type' => $data['employment_type'] ?? null,
+            'hire_date' => $data['hire_date'] ?? null,
+            'manager_id' => $data['manager_id'] ?? null,
+        ]);
+
+        $user->assignRole($data['role']);
+
+        // Sync to user_has_role table
+        $role = Role::where('name', $data['role'])->first();
+        if ($role) {
+            UserHasRole::updateOrCreate(
+                ['user_id' => $user->id, 'role_id' => $role->id],
+                ['user_id' => $user->id, 'role_id' => $role->id]
+            );
+        }
+
+        return redirect()
+            ->route('users.index')
+            ->with('status', 'User created successfully.');
+    }
+
+    public function show(User $user)
+    {
+        $user->load(['roles', 'assignedModules.module', 'progress.module', 'certificates.module']);
+        
+        return view('users.show', compact('user'));
+    }
+
+    public function edit(User $user)
+    {
+        $roles = Role::whereIn('name', ['learner', 'instructor'])->get();
+        $departments = Department::orderBy('name')->get();
+        $user->load('roles');
+        
+        return view('users.edit', compact('user', 'roles', 'departments'));
+    }
+
+    public function update(Request $request, User $user)
+    {
+        $data = $request->validate([
+            'first_name' => ['required', 'string', 'max:255'],
+            'last_name' => ['required', 'string', 'max:255'],
+            'email' => ['required', 'string', 'email', 'max:255', 'unique:users,email,' . $user->id],
+            'password' => ['nullable', 'string', 'min:8', 'confirmed'],
+            'role' => ['required', 'exists:roles,name'],
+            'department_id' => ['nullable', 'exists:departments,id'],
+            'job_title' => ['nullable', 'string', 'max:120'],
+            'phone' => ['nullable', 'string', 'max:32'],
+            'office_location' => ['nullable', 'string', 'max:120'],
+            'employment_type' => ['nullable', 'string', 'max:32'],
+            'hire_date' => ['nullable', 'date'],
+            'manager_id' => ['nullable', 'exists:users,id'],
+        ]);
+
+        $user->update([
+            'first_name' => $data['first_name'],
+            'last_name' => $data['last_name'],
+            'name' => trim($data['first_name'] . ' ' . $data['last_name']),
+            'email' => $data['email'],
+            'department_id' => $data['department_id'] ?? null,
+            'job_title' => $data['job_title'] ?? null,
+            'phone' => $data['phone'] ?? null,
+            'office_location' => $data['office_location'] ?? null,
+            'employment_type' => $data['employment_type'] ?? null,
+            'hire_date' => $data['hire_date'] ?? null,
+            'manager_id' => $data['manager_id'] ?? null,
+            'job_title' => $data['job_title'] ?? null,
+            'phone' => $data['phone'] ?? null,
+            'office_location' => $data['office_location'] ?? null,
+            'employment_type' => $data['employment_type'] ?? null,
+            'hire_date' => $data['hire_date'] ?? null,
+            'manager_id' => $data['manager_id'] ?? null,
+        ]);
+
+        if ($request->filled('password')) {
+            $user->update([
+                'password' => Hash::make($data['password']),
+            ]);
+        }
+
+        // Sync roles
+        $user->syncRoles([$data['role']]);
+
+        // Sync to user_has_role table
+        $role = Role::where('name', $data['role'])->first();
+        if ($role) {
+            // Remove old role assignments
+            UserHasRole::where('user_id', $user->id)->delete();
+            // Add new role assignment
+            UserHasRole::create([
+                'user_id' => $user->id,
+                'role_id' => $role->id,
+            ]);
+        }
+
+        return redirect()
+            ->route('users.index')
+            ->with('status', 'User updated successfully.');
+    }
+
+    public function destroy(User $user)
+    {
+        $user->delete();
+
+        return redirect()
+            ->route('users.index')
+            ->with('status', 'User deleted successfully.');
+    }
+
+    /**
+     * Self-enrollment for learners
+     */
+    public function enroll(Request $request, $moduleId)
+    {
+        $user = $request->user();
+        
+        if (!$user->hasRole('learner') || $user->hasRole('admin')) {
+            return redirect()->back()->with('error', 'Only learners can enroll in modules.');
+        }
+
+        $module = \App\Models\TrainingModule::findOrFail($moduleId);
+
+        if ($module->status !== 'published') {
+            return redirect()->back()->with('error', 'This module is not available for enrollment.');
+        }
+
+        // A course may build on others. The gate reads the learner's own
+        // completion history, so nothing can be started out of order.
+        $prerequisites = app(PrerequisiteService::class);
+        $missing = $prerequisites->missingFor($user, $module);
+
+        if ($missing->isNotEmpty()) {
+            return redirect()->back()->with('error', $prerequisites->blockMessage($missing));
+        }
+
+        // Check if already enrolled
+        $existingAssignment = \App\Models\AssignedModule::where('training_module_id', $moduleId)
+            ->where('user_id', $user->id)
+            ->first();
+
+        if ($existingAssignment) {
+            return redirect()->back()->with('error', 'You are already enrolled in this module.');
+        }
+
+        // Check if there is already a pending enrollment request
+        $existingRequest = \App\Models\EnrollmentRequest::where('training_module_id', $moduleId)
+            ->where('user_id', $user->id)
+            ->where('status', 'pending')
+            ->first();
+
+        if ($existingRequest) {
+            return redirect()->back()->with('error', 'You already have a pending enrollment request for this module.');
+        }
+
+        // Create pending enrollment request
+        $enrollmentRequest = \App\Models\EnrollmentRequest::create([
+            'training_module_id' => $moduleId,
+            'user_id' => $user->id,
+            'status' => 'pending',
+        ]);
+
+        app(\App\Services\NotificationService::class)->enrollmentRequested($module, $user);
+
+        return redirect()
+            ->route('modules.show', $module)
+            ->with('status', 'Enrollment request submitted. Waiting for instructor approval.');
+    }
+
+    /**
+     * Learner's progress view
+     */
+    public function myProgress()
+    {
+        $user = auth()->user();
+        
+        $enrollments = $user->assignedModules()
+            ->with(['module.category', 'module.lessons'])
+            ->latest()
+            ->get();
+
+        $progress = $user->progress()
+            ->with('module')
+            ->get()
+            ->keyBy('training_module_id');
+
+        return view('users.my-progress', compact('enrollments', 'progress'));
+    }
+
+    /**
+     * Learner's enrollments view
+     */
+    public function myEnrollments()
+    {
+        $user = auth()->user();
+        
+        $enrollments = $user->assignedModules()
+            ->with(['module.category', 'module.lessons', 'module.quizzes'])
+            ->latest()
+            ->paginate(10);
+
+        $availableModules = \App\Models\TrainingModule::where('status', 'published')
+            ->whereDoesntHave('assignments', function ($query) use ($user) {
+                $query->where('user_id', $user->id);
+            })
+            ->with(['category', 'lessons', 'quizzes'])
+            ->latest()
+            ->paginate(10);
+
+        return view('users.my-enrollments', compact('enrollments', 'availableModules'));
+    }
+
+    /**
+     * Return JSON progress for the authenticated user (for live polling)
+     */
+    public function progressJson()
+    {
+        $user = auth()->user();
+
+        $progress = $user->progress()->get()->map(function ($p) {
+            return [
+                'training_module_id' => $p->training_module_id,
+                'completed_lessons' => $p->completed_lessons,
+                'total_lessons' => $p->total_lessons,
+                'percentage' => $p->percentage,
+                'last_accessed_at' => $p->last_accessed_at ? $p->last_accessed_at->toIso8601String() : null,
+            ];
+        })->keyBy('training_module_id');
+
+        return response()->json($progress);
+    }
+}
+
+
+===== ReportController.php =====
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\AssignedModule;
+use App\Models\Certificate;
+use App\Models\Department;
+use App\Models\LearningTimeLog;
+use App\Models\KnowledgeFile;
+use App\Models\ModuleProgress;
+use App\Models\TrainingModule;
+use App\Models\User;
+use Carbon\Carbon;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+
+/**
+ * Monitoring reports for admins (all modules) and instructors (their modules).
+ *
+ * Every figure on the page comes from one of three sources:
+ *   - assigned_modules    → who is enrolled, when
+ *   - module_progress     → how far each learner has got
+ *   - learning_time_logs  → how long each learner actually spent
+ *
+ * The same filters (date range, course, department) are applied to all of
+ * them, so the KPI cards, charts and tables always describe the same slice.
+ */
+class ReportController extends Controller
+{
+    public function __construct()
+    {
+        $this->middleware(function ($request, $next) {
+            $user = $request->user();
+
+            abort_unless(
+                $user && ($user->hasRole('admin') || $user->hasRole('instructor')),
+                403
+            );
+
+            return $next($request);
+        });
+    }
+
+    public function index(Request $request)
+    {
+        $user = $request->user();
+        $isAdmin = $user->hasRole('admin');
+
+        [$from, $to] = $this->resolveRange($request);
+        $fromDate = Carbon::parse($from)->startOfDay();
+        $toDate = Carbon::parse($to)->endOfDay();
+
+        // ---- Scope: which modules may this user report on? -----------------
+        $moduleQuery = TrainingModule::query();
+
+        if (! $isAdmin) {
+            $allowedIds = AssignedModule::where('assigned_by', $user->id)
+                ->pluck('training_module_id')
+                ->merge(TrainingModule::where('created_by', $user->id)->pluck('id'))
+                ->merge($user->advisedModules()->pluck('training_modules.id'))
+                ->unique()
+                ->values();
+
+            $moduleQuery->whereIn('id', $allowedIds);
+        }
+
+        $modules = $moduleQuery->orderBy('title')->get(['id', 'title']);
+        $moduleIds = $modules->pluck('id');
+
+        $selectedModule = $request->filled('module_id') ? $request->integer('module_id') : null;
+        if ($selectedModule) {
+            $moduleIds = $moduleIds->intersect([$selectedModule])->values();
+        }
+
+        $departments = Department::orderBy('name')->get(['id', 'name']);
+        $selectedDepartment = $request->filled('department_id') ? $request->integer('department_id') : null;
+
+        $deptUserIds = $selectedDepartment
+            ? User::where('department_id', $selectedDepartment)->pluck('id')
+            : null;
+
+        // ---- Base scopes ---------------------------------------------------
+        $assignmentBase = function () use ($moduleIds, $deptUserIds) {
+            $q = AssignedModule::whereIn('training_module_id', $moduleIds);
+            if ($deptUserIds !== null) {
+                $q->whereIn('user_id', $deptUserIds);
+            }
+            return $q;
+        };
+
+        $progressBase = function () use ($moduleIds, $deptUserIds) {
+            $q = ModuleProgress::whereIn('training_module_id', $moduleIds)
+                // Only count progress that belongs to an actual enrolment,
+                // otherwise staff who browsed a module inflate completion.
+                ->whereExists(function ($sub) {
+                    $sub->select(DB::raw(1))
+                        ->from('assigned_modules')
+                        ->whereColumn('assigned_modules.user_id', 'module_progress.user_id')
+                        ->whereColumn('assigned_modules.training_module_id', 'module_progress.training_module_id');
+                });
+            if ($deptUserIds !== null) {
+                $q->whereIn('user_id', $deptUserIds);
+            }
+            return $q;
+        };
+
+        $timeBase = function () use ($moduleIds, $deptUserIds) {
+            $q = LearningTimeLog::whereIn('training_module_id', $moduleIds);
+            if ($deptUserIds !== null) {
+                $q->whereIn('user_id', $deptUserIds);
+            }
+            return $q;
+        };
+
+        // ---- KPI cards -----------------------------------------------------
+        $enrolledLearners = (clone $assignmentBase())->distinct()->count('user_id');
+        $newEnrollments = (clone $assignmentBase())
+            ->whereBetween('created_at', [$fromDate, $toDate])
+            ->count();
+
+        $activeLearners = (clone $timeBase())
+            ->whereBetween('tracked_on', [$from, $to])
+            ->distinct()
+            ->count('user_id');
+
+        $totalSeconds = (int) (clone $timeBase())
+            ->whereBetween('tracked_on', [$from, $to])
+            ->sum('seconds');
+
+        // Completion rate must be per enrolment (module-user pair), not per
+        // distinct learner: one learner enrolled twice is two enrolments.
+        $totalEnrollments = (clone $assignmentBase())->count();
+        $completedEnrollments = (clone $progressBase())->where('percentage', '>=', 100)->count();
+        $avgProgress = round((float) ((clone $progressBase())->avg('percentage') ?? 0), 1);
+
+        $certificatesIssued = Certificate::whereIn('training_module_id', $moduleIds)
+            ->when($deptUserIds !== null, fn ($q) => $q->whereIn('user_id', $deptUserIds))
+            ->whereBetween('issued_at', [$from, $to])
+            ->count();
+
+        $kpis = [
+            'enrolled_learners' => $enrolledLearners,
+            'new_enrollments' => $newEnrollments,
+            'active_learners' => $activeLearners,
+            'total_seconds' => $totalSeconds,
+            'total_enrollments' => $totalEnrollments,
+            'completed_enrollments' => $completedEnrollments,
+            'avg_progress' => $avgProgress,
+            'certificates' => $certificatesIssued,
+            'completion_rate' => $totalEnrollments > 0
+                ? min(100.0, round($completedEnrollments / $totalEnrollments * 100, 1))
+                : 0.0,
+        ];
+
+        // ---- Enrollments per course (period) -------------------------------
+        $enrollmentsByCourse = (clone $assignmentBase())
+            ->whereBetween('created_at', [$fromDate, $toDate])
+            ->select(
+                'training_module_id',
+                DB::raw('COUNT(*) as enrollments'),
+                DB::raw('COUNT(DISTINCT user_id) as learners')
+            )
+            ->groupBy('training_module_id')
+            ->orderByDesc('enrollments')
+            ->get()
+            ->map(fn ($row) => [
+                'module_id' => $row->training_module_id,
+                'title' => $modules->firstWhere('id', $row->training_module_id)->title ?? 'Removed module',
+                'enrollments' => (int) $row->enrollments,
+                'learners' => (int) $row->learners,
+            ]);
+
+        // ---- Trending: this period vs the equally long previous period -----
+        $periodDays = max(Carbon::parse($from)->diffInDays(Carbon::parse($to)) + 1, 1);
+        $prevFrom = Carbon::parse($from)->subDays($periodDays);
+        $prevTo = Carbon::parse($from)->subDay();
+
+        $currentCounts = (clone $assignmentBase())
+            ->whereBetween('created_at', [$fromDate, $toDate])
+            ->select('training_module_id', DB::raw('COUNT(*) as total'))
+            ->groupBy('training_module_id')
+            ->pluck('total', 'training_module_id');
+
+        $previousCounts = (clone $assignmentBase())
+            ->whereBetween('created_at', [$prevFrom->copy()->startOfDay(), $prevTo->copy()->endOfDay()])
+            ->select('training_module_id', DB::raw('COUNT(*) as total'))
+            ->groupBy('training_module_id')
+            ->pluck('total', 'training_module_id');
+
+        $trending = $moduleIds->map(function ($id) use ($modules, $currentCounts, $previousCounts) {
+            $current = (int) ($currentCounts[$id] ?? 0);
+            $previous = (int) ($previousCounts[$id] ?? 0);
+            $growth = $previous > 0
+                ? round((($current - $previous) / $previous) * 100, 1)
+                : ($current > 0 ? 100.0 : 0.0);
+
+            return [
+                'module_id' => $id,
+                'title' => $modules->firstWhere('id', $id)->title ?? 'Removed module',
+                'current' => $current,
+                'previous' => $previous,
+                'growth' => $growth,
+                'is_new' => $previous === 0 && $current > 0,
+            ];
+        })
+            ->sortByDesc(fn ($row) => [$row['growth'], $row['current']])
+            ->take(3)
+            ->values();
+
+        $trendingModule = $trending->first();
+
+        // ---- Enrollment trend over the selected window ---------------------
+        $rawDaily = (clone $assignmentBase())
+            ->whereBetween('created_at', [$fromDate, $toDate])
+            ->select(DB::raw('DATE(created_at) as day'), DB::raw('COUNT(*) as total'))
+            ->groupBy('day')
+            ->orderBy('day')
+            ->pluck('total', 'day');
+
+        $trendGranularity = $periodDays > 62 ? 'month' : 'day';
+        $trendSeries = $this->buildTrend($rawDaily, Carbon::parse($from), Carbon::parse($to), $trendGranularity);
+
+        // ---- Time on course -------------------------------------------------
+        $timeByCourse = (clone $timeBase())
+            ->whereBetween('tracked_on', [$from, $to])
+            ->select(
+                'training_module_id',
+                DB::raw('SUM(seconds) as total_seconds'),
+                DB::raw('COUNT(DISTINCT user_id) as learners')
+            )
+            ->groupBy('training_module_id')
+            ->orderByDesc('total_seconds')
+            ->get()
+            ->map(fn ($row) => [
+                'module_id' => $row->training_module_id,
+                'title' => $modules->firstWhere('id', $row->training_module_id)->title ?? 'Removed module',
+                'seconds' => (int) $row->total_seconds,
+                'learners' => (int) $row->learners,
+            ]);
+
+        // ---- Completion mix -------------------------------------------------
+        $progressRows = (clone $progressBase())->get(['percentage']);
+        $completed = $progressRows->where('percentage', '>=', 100)->count();
+        $inProgress = $progressRows->filter(fn ($r) => $r->percentage > 0 && $r->percentage < 100)->count();
+        $progressRowsCount = $progressRows->count();
+        $notStarted = max($kpis['total_enrollments'] - ($completed + $inProgress), 0);
+
+        $completionMix = [
+            'completed' => $completed,
+            'in_progress' => $inProgress,
+            'not_started' => $notStarted,
+            'tracked_rows' => $progressRowsCount,
+        ];
+
+        // ---- Department mix (learners enrolled) ------------------------------
+        $departmentMix = User::query()
+            ->select(DB::raw('COALESCE(departments.name, "Unassigned") as department'), DB::raw('COUNT(DISTINCT users.id) as learners'))
+            ->leftJoin('departments', 'users.department_id', '=', 'departments.id')
+            ->whereIn('users.id', (clone $assignmentBase())->select('user_id'))
+            ->when($deptUserIds !== null, fn ($q) => $q->whereIn('users.id', $deptUserIds))
+            ->groupBy('department')
+            ->orderByDesc('learners')
+            ->get();
+
+        // ---- Learner × course time (top rows) --------------------------------
+        $learnerTime = (clone $timeBase())
+            ->whereBetween('tracked_on', [$from, $to])
+            ->select(
+                'user_id',
+                'training_module_id',
+                DB::raw('SUM(seconds) as total_seconds'),
+                DB::raw('MAX(tracked_on) as last_seen')
+            )
+            ->groupBy('user_id', 'training_module_id')
+            ->orderByDesc('total_seconds')
+            ->limit(25)
+            ->get();
+
+        $learnerIds = $learnerTime->pluck('user_id')->unique();
+        $learners = User::with('department')->whereIn('id', $learnerIds)->get()->keyBy('id');
+        $lessonsCompletedMap = DB::table('lesson_completions')
+            ->where('status', 'approved')
+            ->whereIn('user_id', $learnerIds)
+            ->select('user_id', 'training_module_id', DB::raw('COUNT(*) as total'))
+            ->groupBy('user_id', 'training_module_id')
+            ->get()
+            ->keyBy(fn ($row) => $row->user_id . ':' . $row->training_module_id);
+
+        $learnerTimeRows = $learnerTime->map(function ($row) use ($learners, $modules, $lessonsCompletedMap) {
+            $learner = $learners->get($row->user_id);
+
+            return [
+                'user' => $learner->name ?? 'Removed user',
+                'department' => $learner->department->name ?? '—',
+                'module' => $modules->firstWhere('id', $row->training_module_id)->title ?? 'Removed module',
+                'seconds' => (int) $row->total_seconds,
+                'lessons_completed' => (int) ($lessonsCompletedMap[$row->user_id . ':' . $row->training_module_id]->total ?? 0),
+                'last_seen' => $row->last_seen,
+            ];
+        });
+
+        // ---- Course performance table ----------------------------------------
+        $enrolledPerModule = (clone $assignmentBase())
+            ->select('training_module_id', DB::raw('COUNT(DISTINCT user_id) as learners'))
+            ->groupBy('training_module_id')
+            ->pluck('learners', 'training_module_id');
+
+        $completedPerModule = (clone $progressBase())
+            ->completed()
+            ->select('training_module_id', DB::raw('COUNT(*) as total'))
+            ->groupBy('training_module_id')
+            ->pluck('total', 'training_module_id');
+
+        $avgProgressPerModule = (clone $progressBase())
+            ->select('training_module_id', DB::raw('AVG(percentage) as avg_progress'))
+            ->groupBy('training_module_id')
+            ->pluck('avg_progress', 'training_module_id');
+
+        $timePerModule = (clone $timeBase())
+            ->whereBetween('tracked_on', [$from, $to])
+            ->select('training_module_id', DB::raw('SUM(seconds) as total_seconds'))
+            ->groupBy('training_module_id')
+            ->pluck('total_seconds', 'training_module_id');
+
+        $lastActivityPerModule = (clone $timeBase())
+            ->select('training_module_id', DB::raw('MAX(tracked_on) as last_seen'))
+            ->groupBy('training_module_id')
+            ->pluck('last_seen', 'training_module_id');
+
+        $courses = $modules->map(function ($module) use (
+            $enrolledPerModule,
+            $completedPerModule,
+            $avgProgressPerModule,
+            $timePerModule,
+            $lastActivityPerModule
+        ) {
+            $learners = (int) ($enrolledPerModule[$module->id] ?? 0);
+            $completed = (int) ($completedPerModule[$module->id] ?? 0);
+            $seconds = (int) ($timePerModule[$module->id] ?? 0);
+
+            return [
+                'module_id' => $module->id,
+                'title' => $module->title,
+                'learners' => $learners,
+                'completed' => $completed,
+                'completion_rate' => $learners > 0 ? min(100.0, round($completed / $learners * 100, 1)) : 0.0,
+                'avg_progress' => min(100.0, round((float) ($avgProgressPerModule[$module->id] ?? 0), 1)),
+                'seconds' => $seconds,
+                'avg_seconds_per_learner' => $learners > 0 ? (int) round($seconds / $learners) : 0,
+                'last_seen' => $lastActivityPerModule[$module->id] ?? null,
+            ];
+        })
+            ->sortByDesc('learners')
+            ->values();
+
+        // ---- Quiz performance -------------------------------------------------
+        $quizPerformance = DB::table('quiz_attempts')
+            ->join('quizzes', 'quiz_attempts.quiz_id', '=', 'quizzes.id')
+            ->whereIn('quizzes.training_module_id', $moduleIds)
+            ->when($deptUserIds !== null, fn ($q) => $q->whereIn('quiz_attempts.user_id', $deptUserIds))
+            ->whereNotNull('quiz_attempts.submitted_at')
+            ->whereBetween('quiz_attempts.created_at', [$fromDate, $toDate])
+            ->select(
+                'quizzes.id',
+                'quizzes.title',
+                DB::raw('COUNT(*) as attempts'),
+                DB::raw('COUNT(DISTINCT quiz_attempts.user_id) as takers'),
+                DB::raw('SUM(CASE WHEN quiz_attempts.status = "passed" THEN 1 ELSE 0 END) as passed'),
+                DB::raw('AVG(quiz_attempts.score) as avg_score')
+            )
+            ->groupBy('quizzes.id', 'quizzes.title')
+            ->orderByDesc('attempts')
+            ->get()
+            ->map(fn ($row) => [
+                'title' => $row->title ?? 'Untitled quiz',
+                'attempts' => (int) $row->attempts,
+                'takers' => (int) $row->takers,
+                'passed' => (int) $row->passed,
+                'pass_rate' => $row->attempts > 0 ? round($row->passed / $row->attempts * 100, 1) : 0.0,
+                'avg_score' => round((float) $row->avg_score, 1),
+            ]);
+
+        $timeTrackingEnabled = LearningTimeLog::whereIn('training_module_id', $moduleIds)->exists();
+
+        $recentAssignments = (clone $assignmentBase())
+            ->with(['user', 'module'])
+            ->latest()
+            ->take(8)
+            ->get();
+
+        $recentCertificates = Certificate::with(['user', 'module'])
+            ->whereIn('training_module_id', $moduleIds)
+            ->when($deptUserIds !== null, fn ($query) => $query->whereIn('user_id', $deptUserIds))
+            ->when(! $isAdmin, fn ($query) => $query->where('issued_by', $user->id))
+            ->latest('issued_at')
+            ->take(8)
+            ->get();
+
+        $recentModules = TrainingModule::with('category')
+            ->whereIn('id', $moduleIds)
+            ->latest()
+            ->take(6)
+            ->get();
+
+        $recentKnowledge = KnowledgeFile::with(['uploader', 'module', 'department'])
+            ->where(function ($query) use ($moduleIds, $user, $isAdmin, $selectedModule) {
+                if ($isAdmin) {
+                    $query->whereIn('training_module_id', $moduleIds);
+                } elseif ($selectedModule) {
+                    $query->whereIn('training_module_id', $moduleIds);
+                } else {
+                    $query->whereIn('training_module_id', $moduleIds)
+                        ->orWhere('uploaded_by', $user->id);
+                }
+            })
+            ->when($selectedDepartment !== null, fn ($query) => $query->where('department_id', $selectedDepartment))
+            ->latest()
+            ->take(6)
+            ->get();
+
+        return view('reports.index', [
+            'kpis' => $kpis,
+            'enrollmentsByCourse' => $enrollmentsByCourse,
+            'trending' => $trending,
+            'trendingModule' => $trendingModule,
+            'trendSeries' => $trendSeries,
+            'trendGranularity' => $trendGranularity,
+            'timeByCourse' => $timeByCourse,
+            'completionMix' => $completionMix,
+            'departmentMix' => $departmentMix,
+            'learnerTimeRows' => $learnerTimeRows,
+            'courses' => $courses,
+            'quizPerformance' => $quizPerformance,
+            'modules' => $modules,
+            'departments' => $departments,
+            'selectedModule' => $selectedModule,
+            'selectedDepartment' => $selectedDepartment,
+            'from' => $from,
+            'to' => $to,
+            'isAdmin' => $isAdmin,
+            'timeTrackingEnabled' => $timeTrackingEnabled,
+            'recentAssignments' => $recentAssignments,
+            'recentCertificates' => $recentCertificates,
+            'recentModules' => $recentModules,
+            'recentKnowledge' => $recentKnowledge,
+        ]);
+    }
+
+    /**
+     * CSV export of a report table.
+     *
+     * Renders index() and reads its view data, so the file is guaranteed to
+     * match what the user is looking at — same filters, same numbers.
+     */
+    public function export(Request $request)
+    {
+        $data = $this->index($request)->getData();
+        $type = (string) $request->query('type', 'courses');
+
+        $header = [];
+        $body = [];
+
+        if ($type === 'learners') {
+            $header = ['Learner', 'Department', 'Course', 'Time spent (hours)', 'Lessons completed', 'Last active'];
+
+            foreach ($data['learnerTimeRows'] as $row) {
+                $body[] = [
+                    $row['user'],
+                    $row['department'],
+                    $row['module'],
+                    round($row['seconds'] / 3600, 2),
+                    $row['lessons_completed'],
+                    $row['last_seen'],
+                ];
+            }
+        } elseif ($type === 'quizzes') {
+            $header = ['Quiz', 'Attempts', 'Learners', 'Passed', 'Pass rate (%)', 'Average score'];
+
+            foreach ($data['quizPerformance'] as $row) {
+                $body[] = [
+                    $row['title'],
+                    $row['attempts'],
+                    $row['takers'],
+                    $row['passed'],
+                    $row['pass_rate'],
+                    $row['avg_score'],
+                ];
+            }
+        } else {
+            $type = 'courses';
+            $header = [
+                'Course', 'Enrolled learners', 'Completed', 'Completion rate (%)',
+                'Avg progress (%)', 'Time spent (hours)', 'Avg time per learner (minutes)', 'Last activity',
+            ];
+
+            foreach ($data['courses'] as $row) {
+                $body[] = [
+                    $row['title'],
+                    $row['learners'],
+                    $row['completed'],
+                    $row['completion_rate'],
+                    $row['avg_progress'],
+                    round($row['seconds'] / 3600, 2),
+                    (int) round($row['avg_seconds_per_learner'] / 60),
+                    $row['last_seen'],
+                ];
+            }
+        }
+
+        $filename = 'lms-report-' . $type . '-' . now()->format('Y-m-d') . '.csv';
+
+        return response()->streamDownload(function () use ($header, $body) {
+            $handle = fopen('php://output', 'w');
+
+            // UTF-8 BOM so Excel opens the file with the right encoding.
+            fwrite($handle, "\xEF\xBB\xBF");
+
+            fputcsv($handle, $header);
+
+            foreach ($body as $line) {
+                fputcsv($handle, $line);
+            }
+
+            fclose($handle);
+        }, $filename, ['Content-Type' => 'text/csv; charset=UTF-8']);
+    }
+    /**
+     * Normalise the requested window and default it to the last 30 days.
+     * Swaps inverted ranges instead of failing, because the date pickers are
+     * two independent inputs.
+     */
+    private function resolveRange(Request $request): array
+    {
+        $from = $request->date('from') ?: now()->subDays(29);
+        $to = $request->date('to') ?: now();
+
+        if ($from->gt($to)) {
+            [$from, $to] = [$to, $from];
+        }
+
+        return [$from->toDateString(), $to->toDateString()];
+    }
+
+    /**
+     * Build a gap-free series so the chart does not imply activity on days
+     * that simply have no rows.
+     */
+    private function buildTrend($rawCounts, Carbon $start, Carbon $end, string $granularity): array
+    {
+        $labels = [];
+        $values = [];
+
+        if ($granularity === 'month') {
+            $cursor = $start->copy()->startOfMonth();
+            $last = $end->copy()->startOfMonth();
+
+            while ($cursor->lte($last)) {
+                $key = $cursor->format('Y-m');
+                $labels[] = $cursor->format('M Y');
+                $values[] = (int) $rawCounts
+                    ->filter(fn ($total, $day) => str_starts_with((string) $day, $key))
+                    ->sum();
+                $cursor->addMonth();
+            }
+
+            return ['labels' => $labels, 'values' => $values];
+        }
+
+        $cursor = $start->copy()->startOfDay();
+        $last = $end->copy()->startOfDay();
+
+        while ($cursor->lte($last)) {
+            $key = $cursor->toDateString();
+            $labels[] = $cursor->format('d M');
+            $values[] = (int) ($rawCounts[$key] ?? 0);
+            $cursor->addDay();
+        }
+
+        return ['labels' => $labels, 'values' => $values];
+    }
+}
+
+
+===== ModuleTemplateController.php =====
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Category;
+use App\Models\Department;
+use App\Models\MediaItem;
+use App\Models\Question;
+use App\Models\QuestionOption;
+use App\Models\Quiz;
+use App\Models\TrainingModule;
+use App\Models\User;
+use App\Services\MediaService;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Validation\Rule;
+
+/**
+ * "Create module from template" — a three-step flow:
+ *
+ *   1. structure()        instructor names lessons/quizzes (no content yet)
+ *   2. content()          downloads a CSV pre-filled with that structure,
+ *                         fills in descriptions/links, uploads it back with media
+ *   3. store()            one transaction creates module + lessons + quizzes + questions
+ *
+ * The draft lives in the session between steps so nothing partial is written
+ * to the database until the instructor confirms.
+ */
+class ModuleTemplateController extends Controller
+{
+    private const DRAFT_KEY = 'module_template_draft';
+
+    public function __construct()
+    {
+        $this->middleware('permission:manage modules');
+    }
+
+    // ---------------------------------------------------------------------
+    // Step 1 — structure
+    // ---------------------------------------------------------------------
+
+    public function structure(Request $request)
+    {
+        $categories = Category::orderBy('name')->pluck('name', 'id');
+        $departments = Department::orderBy('name')->get();
+        $advisorOptions = User::whereHas('roles', fn ($q) => $q->whereIn('name', ['instructor', 'instructor_manager']))->orderBy('name')->get(['id', 'name']);
+
+        return view('modules.create-template-structure', [
+            'categories' => $categories,
+            'departments' => $departments,
+            'advisorOptions' => $advisorOptions,
+            'prerequisiteOptions' => TrainingModule::orderBy('title')->get(['id', 'title', 'status']),
+            'draft' => session(self::DRAFT_KEY),
+        ]);
+    }
+
+    public function storeStructure(Request $request)
+    {
+        $data = $request->validate([
+            'title' => ['required', 'string', 'max:255'],
+            'category_id' => ['required', 'exists:categories,id'],
+            'department_id' => ['nullable', 'exists:departments,id'],
+            'advisors' => ['nullable', 'array'],
+            'advisors.*' => ['integer', 'exists:users,id'],
+            'prerequisites' => ['nullable', 'array'],
+            'prerequisites.*' => ['integer', 'exists:training_modules,id'],
+            'description' => ['nullable', 'string'],
+            'training_topics' => ['nullable', 'string', 'max:10000'],
+            'learning_outcomes' => ['nullable', 'string', 'max:10000'],
+            'methodology' => ['nullable', 'string', 'max:10000'],
+            'target_audience' => ['nullable', 'string', 'max:10000'],
+            'modality' => ['nullable', 'string', 'max:100'],
+            'start_date_description' => ['nullable', 'string', 'max:255'],
+            'difficulty_level' => ['nullable', Rule::in(['Beginner', 'Intermediate', 'Advanced'])],
+            'certificate_description' => ['nullable', 'string', 'max:255'],
+            'provider_name' => ['nullable', 'string', 'max:255'],
+            'duration_minutes' => ['nullable', 'integer', 'min:1'],
+            'status' => ['nullable', Rule::in(['draft', 'published', 'archived'])],
+            'course_type' => ['required', Rule::in(['sequential', 'free'])],
+            'assignment_submission_required' => ['nullable', 'boolean'],
+            'peer_feedback_required' => ['nullable', 'boolean'],
+            'structure' => ['required', 'string'],
+        ]);
+
+        $rows = json_decode($data['structure'], true);
+
+        if (! is_array($rows) || count($rows) === 0) {
+            return back()
+                ->withInput()
+                ->withErrors(['structure' => 'Add at least one lesson or quiz to the structure.']);
+        }
+
+        $clean = [];
+        foreach (array_values($rows) as $index => $row) {
+            $type = ($row['type'] ?? 'lesson') === 'quiz' ? 'quiz' : 'lesson';
+            $title = trim((string) ($row['title'] ?? ''));
+
+            if ($title === '') {
+                return back()
+                    ->withInput()
+                    ->withErrors(['structure' => 'Row ' . ($index + 1) . ' has no title.']);
+            }
+
+            $clean[] = [
+                'type' => $type,
+                'title' => mb_substr($title, 0, 255),
+                'minutes' => $type === 'lesson' ? max((int) ($row['minutes'] ?? 0), 0) : 0,
+                'passing_score' => $type === 'quiz'
+                    ? min(max((int) ($row['passing_score'] ?? 70), 1), 100)
+                    : null,
+            ];
+        }
+
+        session([self::DRAFT_KEY => [
+            'title' => $data['title'],
+            'category_id' => (int) $data['category_id'],
+            'description' => $data['description'] ?? null,
+            'training_topics' => $data['training_topics'] ?? null,
+            'learning_outcomes' => $data['learning_outcomes'] ?? null,
+            'methodology' => $data['methodology'] ?? null,
+            'target_audience' => $data['target_audience'] ?? null,
+            'modality' => $data['modality'] ?? null,
+            'start_date_description' => $data['start_date_description'] ?? null,
+            'difficulty_level' => $data['difficulty_level'] ?? null,
+            'certificate_description' => $data['certificate_description'] ?? null,
+            'provider_name' => $data['provider_name'] ?? null,
+            'duration_minutes' => $data['duration_minutes'] ?? null,
+            'status' => $data['status'] ?? 'draft',
+            'course_type' => $data['course_type'],
+            'assignment_submission_required' => $request->boolean('assignment_submission_required'),
+            'peer_feedback_required' => $request->boolean('peer_feedback_required'),
+            'department_id' => $data['department_id'] ?? null,
+            'advisors' => array_map('intval', $data['advisors'] ?? []),
+            'prerequisites' => array_map('intval', $data['prerequisites'] ?? []),
+            'rows' => $clean,
+        ]]);
+
+        return redirect()->route('modules.create.template.content');
+    }
+
+    // ---------------------------------------------------------------------
+    // Step 2 — content
+    // ---------------------------------------------------------------------
+
+    public function content()
+    {
+        $draft = session(self::DRAFT_KEY);
+
+        if (! $draft) {
+            return redirect()
+                ->route('modules.create.template')
+                ->with('error', 'Start by defining the module structure.');
+        }
+
+        return view('modules.create-template-content', [
+            'draft' => $draft,
+            'categoryName' => Category::find($draft['category_id'])->name ?? '—',
+            'lessonCount' => collect($draft['rows'])->where('type', 'lesson')->count(),
+            'quizCount' => collect($draft['rows'])->where('type', 'quiz')->count(),
+        ]);
+    }
+
+    /**
+     * CSV is used rather than .xlsx on purpose: it opens natively in Excel and
+     * Google Sheets and needs no extra PHP spreadsheet dependency in production.
+     */
+    public function downloadTemplate()
+    {
+        $draft = session(self::DRAFT_KEY);
+
+        if (! $draft) {
+            return redirect()->route('modules.create.template');
+        }
+
+        $lessons = collect($draft['rows'])->where('type', 'lesson')->values();
+        $quizzes = collect($draft['rows'])->where('type', 'quiz')->values();
+        $filename = 'module-template-' . str()->slug($draft['title']) . '.csv';
+
+        return response()->streamDownload(function () use ($draft, $lessons, $quizzes) {
+            $out = fopen('php://output', 'w');
+
+            // UTF-8 BOM so Excel does not mangle accented characters.
+            fputs($out, "\xEF\xBB\xBF");
+
+            $line = fn (array $row) => fputcsv($out, $row, ',', '"');
+
+            $line(['#MODULE']);
+            $line(['title', 'description', 'duration_minutes']);
+            $line([$draft['title'], $draft['description'] ?? '', $draft['duration_minutes'] ?? '']);
+
+            $line([]);
+            $line(['#LESSONS']);
+            $line(['lesson_no', 'title', 'estimated_minutes', 'content', 'youtube_link', 'media_file', 'attachment_file']);
+            foreach ($lessons as $i => $lesson) {
+                $line([
+                    $i + 1,
+                    $lesson['title'],
+                    $lesson['minutes'] ?: '',
+                    '', // content
+                    '', // youtube link
+                    '', // media file name
+                    '', // attachment file name
+                ]);
+            }
+
+            $line([]);
+            $line(['#QUIZZES']);
+            $line(['quiz_no', 'title', 'passing_score']);
+            foreach ($quizzes as $i => $quiz) {
+                $line([$i + 1, $quiz['title'], $quiz['passing_score'] ?? 70]);
+            }
+
+            $line([]);
+            $line(['#QUESTIONS']);
+            $line(['quiz_no', 'question', 'points', 'option_a', 'option_b', 'option_c', 'option_d', 'correct_option']);
+            foreach ($quizzes as $i => $quiz) {
+                // Three starter rows per quiz; empty question cells are skipped.
+                for ($r = 0; $r < 3; $r++) {
+                    $line([$i + 1, '', 1, '', '', '', '', '']);
+                }
+            }
+
+            $line([]);
+            $line(['#NOTES']);
+            $line(['Fill a row per lesson/quiz. Leave a question row empty to skip it.']);
+            $line(['correct_option accepts a, b, c, d (or 1-4). Leave option cells empty for a written-answer question.']);
+            $line(['media_file / attachment_file must match the exact filename you upload in the browser.']);
+
+            fclose($out);
+        }, $filename, ['Content-Type' => 'text/csv; charset=UTF-8']);
+    }
+
+    // ---------------------------------------------------------------------
+    // Step 3 — create
+    // ---------------------------------------------------------------------
+
+    public function store(Request $request)
+    {
+        $draft = session(self::DRAFT_KEY);
+
+        if (! $draft) {
+            return redirect()
+                ->route('modules.create.template')
+                ->with('error', 'Your draft expired. Start the template again.');
+        }
+
+        $request->validate([
+            'template_file' => ['nullable', 'file', 'mimes:csv,txt', 'max:5120'],
+            'media_files' => ['nullable', 'array', 'max:40'],
+            'media_files.*' => ['file', 'max:102400'], // 100 MB each
+        ]);
+
+        $sections = [];
+        if ($request->hasFile('template_file')) {
+            $parsed = $this->parseCsv($request->file('template_file')->getRealPath());
+
+            if ($parsed === null) {
+                return back()->with('error', 'The uploaded file is not a valid template. Download a fresh copy and keep the #SECTION rows.');
+            }
+
+            $sections = $parsed;
+        }
+
+        $uploads = $this->indexUploads($request->file('media_files', []));
+
+        $warnings = [];
+        $createdLessonIds = [];
+
+        DB::beginTransaction();
+
+        try {
+            $module = TrainingModule::create([
+                'title' => $draft['title'],
+                'category_id' => $draft['category_id'],
+                'department_id' => $draft['department_id'] ?? null,
+                'description' => $draft['description'],
+                'training_topics' => $draft['training_topics'] ?? null,
+                'learning_outcomes' => $draft['learning_outcomes'] ?? null,
+                'methodology' => $draft['methodology'] ?? null,
+                'target_audience' => $draft['target_audience'] ?? null,
+                'modality' => $draft['modality'] ?? null,
+                'start_date_description' => $draft['start_date_description'] ?? null,
+                'difficulty_level' => $draft['difficulty_level'] ?? null,
+                'certificate_description' => $draft['certificate_description'] ?? null,
+                'provider_name' => $draft['provider_name'] ?? null,
+                'duration_minutes' => $draft['duration_minutes'],
+                'status' => $draft['status'] ?? 'draft',
+                'course_type' => $draft['course_type'] ?? 'sequential',
+                'assignment_submission_required' => $draft['assignment_submission_required'] ?? false,
+                'peer_feedback_required' => $draft['peer_feedback_required'] ?? false,
+                'created_by' => $request->user()->id,
+            ]);
+
+            // ---- Lessons ---------------------------------------------------
+            $lessonRows = $this->indexByPosition($sections['LESSONS'] ?? [], 'lesson_no');
+            if (! empty($draft['advisors'])) {
+            $module->advisors()->syncWithPivotValues(
+                $draft['advisors'],
+                ['assigned_by' => $request->user()->id]
+            );
+        }
+
+            // Prerequisites were chosen in step 1 of the wizard.
+            $module->prerequisites()->sync($draft['prerequisites'] ?? []);
+        $lessons = collect($draft['rows'])->where('type', 'lesson')->values();
+
+            foreach ($lessons as $index => $row) {
+                $source = $lessonRows[$index + 1] ?? [];
+
+                $lesson = $module->lessons()->create([
+                    'title' => $row['title'],
+                    'content' => $this->nullIfBlank($source['content'] ?? null),
+                    'youtube_link' => $this->nullIfBlank($source['youtube_link'] ?? null),
+                    'estimated_minutes' => (int) ($source['estimated_minutes'] ?? 0) ?: ($row['minutes'] ?: null),
+                    'order' => $index + 1,
+                ]);
+
+                $this->attachFiles($lesson, $source, $uploads, $warnings);
+                $createdLessonIds[] = $lesson->id;
+            }
+
+            // ---- Quizzes + questions ---------------------------------------
+            $quizRows = $this->indexByPosition($sections['QUIZZES'] ?? [], 'quiz_no');
+            $quizzes = collect($draft['rows'])->where('type', 'quiz')->values();
+            $quizMap = []; // quiz_no => Quiz
+
+            foreach ($quizzes as $index => $row) {
+                $source = $quizRows[$index + 1] ?? [];
+
+                $quiz = Quiz::create([
+                    'training_module_id' => $module->id,
+                    'title' => $row['title'],
+                    'passing_score' => (int) ($source['passing_score'] ?? 0) ?: ($row['passing_score'] ?? 70),
+                ]);
+
+                $quizMap[$index + 1] = $quiz;
+            }
+
+            foreach ($sections['QUESTIONS'] ?? [] as $line => $row) {
+                $questionText = trim((string) ($row['question'] ?? ''));
+
+                if ($questionText === '') {
+                    continue; // starter row left empty
+                }
+
+                $quizNo = (int) ($row['quiz_no'] ?? 0);
+                $quiz = $quizMap[$quizNo] ?? null;
+
+                if (! $quiz) {
+                    $warnings[] = 'Question skipped — unknown quiz_no ' . $quizNo . '.';
+                    continue;
+                }
+
+                $question = Question::create([
+                    'quiz_id' => $quiz->id,
+                    'question' => $questionText,
+                    'points' => max((int) ($row['points'] ?? 1), 0),
+                ]);
+
+                $options = [];
+                foreach (['a', 'b', 'c', 'd'] as $letter) {
+                    $text = trim((string) ($row['option_' . $letter] ?? ''));
+                    if ($text !== '') {
+                        $options[$letter] = $text;
+                    }
+                }
+
+                if ($options === []) {
+                    continue; // written-answer question
+                }
+
+                $correct = $this->normalizeCorrect($row['correct_option'] ?? '', array_keys($options));
+
+                foreach ($options as $letter => $text) {
+                    QuestionOption::create([
+                        'question_id' => $question->id,
+                        'option_text' => $text,
+                        'is_correct' => $correct === $letter,
+                    ]);
+                }
+
+                if ($correct === null) {
+                    $warnings[] = 'Question "' . str()->limit($questionText, 40) . '" has no valid correct_option.';
+                }
+            }
+
+            DB::commit();
+        } catch (\Throwable $e) {
+            DB::rollBack();
+            report($e);
+
+            return back()->with('error', 'Could not create the module: ' . $e->getMessage());
+        }
+
+        session()->forget(self::DRAFT_KEY);
+
+        $summary = sprintf(
+            'Module created from template — %d lesson(s), %d quiz(zes).',
+            count($createdLessonIds),
+            count($quizMap)
+        );
+
+        if ($warnings !== []) {
+            $summary .= ' ' . implode(' ', array_slice($warnings, 0, 5));
+        }
+
+        return redirect()
+            ->route('modules.show', $module)
+            ->with('status', $summary);
+    }
+
+    /**
+     * Attach the uploaded media to a lesson by matching the filename written in
+     * the CSV against the files actually uploaded. Unmatched names are reported
+     * instead of failing the whole import.
+     */
+    private function attachFiles($lesson, array $source, array $uploads, array &$warnings): void
+    {
+        $media = app(MediaService::class);
+
+        foreach (['media_file' => MediaItem::KIND_VIDEO, 'attachment_file' => MediaItem::KIND_DOCUMENT] as $column => $kind) {
+            $name = trim((string) ($source[$column] ?? ''));
+
+            if ($name === '') {
+                continue;
+            }
+
+            $file = $uploads[strtolower(basename($name))] ?? null;
+
+            if (! $file) {
+                $warnings[] = 'Upload missing for "' . $name . '" (lesson: ' . $lesson->title . ').';
+                continue;
+            }
+
+            $media->storeFiles(
+                $lesson,
+                [$file],
+                $kind,
+                $kind === MediaItem::KIND_VIDEO ? 'lessons/videos' : 'lessons/files'
+            );
+        }
+    }
+
+    /**
+     * @return array<string, \Illuminate\Http\UploadedFile>
+     */
+    private function indexUploads(array $files): array
+    {
+        $map = [];
+
+        foreach ($files as $file) {
+            if (! $file || ! $file->isValid()) {
+                continue;
+            }
+            $map[strtolower($file->getClientOriginalName())] = $file;
+        }
+
+        return $map;
+    }
+
+    /**
+     * Read the sectioned CSV produced by downloadTemplate().
+     * Returns null when no recognisable section is present.
+     */
+    private function parseCsv(string $path): ?array
+    {
+        $handle = fopen($path, 'r');
+
+        if ($handle === false) {
+            return null;
+        }
+
+        $sections = [];
+        $current = null;
+        $headers = null;
+        $sawSection = false;
+
+        while (($row = fgetcsv($handle)) !== false) {
+            if ($row === [null] || $row === []) {
+                continue;
+            }
+
+            $first = trim((string) ($row[0] ?? ''));
+            $first = preg_replace('/^\xEF\xBB\xBF/', '', $first);
+
+            if ($first === '') {
+                continue;
+            }
+
+            if (str_starts_with($first, '#')) {
+                $current = strtoupper(trim(ltrim($first, '#')));
+                $headers = null;
+                $sawSection = true;
+                continue;
+            }
+
+            if ($headers === null) {
+                $headers = array_map(fn ($h) => strtolower(trim((string) $h)), $row);
+                continue;
+            }
+
+            if ($current === null) {
+                continue;
+            }
+
+            $assoc = [];
+            foreach ($headers as $index => $header) {
+                if ($header === '') {
+                    continue;
+                }
+                $assoc[$header] = trim((string) ($row[$index] ?? ''));
+            }
+
+            $sections[$current][] = $assoc;
+        }
+
+        fclose($handle);
+
+        return $sawSection ? $sections : null;
+    }
+
+    private function indexByPosition(array $rows, string $key): array
+    {
+        $indexed = [];
+
+        foreach ($rows as $row) {
+            $position = (int) ($row[$key] ?? 0);
+            if ($position > 0) {
+                $indexed[$position] = $row;
+            }
+        }
+
+        return $indexed;
+    }
+
+    private function normalizeCorrect(?string $value, array $availableLetters): ?string
+    {
+        $value = strtolower(trim((string) $value));
+
+        if ($value === '') {
+            return null;
+        }
+
+        $map = ['1' => 'a', '2' => 'b', '3' => 'c', '4' => 'd'];
+        $letter = $map[$value] ?? $value;
+
+        if (! in_array($letter, $availableLetters, true)) {
+            $letter = substr($letter, 0, 1);
+        }
+
+        return in_array($letter, $availableLetters, true) ? $letter : null;
+    }
+
+    private function nullIfBlank(?string $value): ?string
+    {
+        $value = is_string($value) ? trim($value) : $value;
+
+        return ($value === '' || $value === null) ? null : $value;
+    }
+}
+
+
+===== RoleController.php =====
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Http\Request;
+use Illuminate\Support\Str;
+use Illuminate\Validation\Rule;
+use Spatie\Permission\Models\Permission;
+use Spatie\Permission\Models\Role;
+
+/**
+ * Role & permission management for administrators.
+ *
+ * Roles drive both middleware (`role:admin`) and abilities (`permission:manage
+ * modules`), so a mistake here can lock people out. The two guard rails:
+ *   - the `admin` role cannot be renamed or deleted
+ *   - a role that still has users cannot be deleted
+ */
+class RoleController extends Controller
+{
+    private const PROTECTED_ROLES = ['admin'];
+
+    public function index()
+    {
+        $roles = Role::withCount(['users', 'permissions'])->orderBy('name')->get();
+        $permissionCount = Permission::count();
+
+        return view('roles.index', compact('roles', 'permissionCount'));
+    }
+
+    public function create()
+    {
+        return view('roles.form', [
+            'role' => new Role(),
+            'groups' => $this->permissionGroups(),
+            'assigned' => old('permissions', []),
+        ]);
+    }
+
+    public function store(Request $request)
+    {
+        $data = $request->validate([
+            'name' => ['required', 'string', 'min:3', 'max:50', 'regex:/^[a-z0-9]+(?:[ _-][a-z0-9]+)*$/', 'unique:roles,name'],
+            'permissions' => ['nullable', 'array'],
+            'permissions.*' => ['string', Rule::exists('permissions', 'name')],
+        ], [
+            'name.regex' => 'Use lowercase letters, numbers, spaces, dashes or underscores.',
+        ]);
+
+        $role = Role::create(['name' => Str::slug($data['name'], ' ')]);
+        $role->syncPermissions($data['permissions'] ?? []);
+
+        return redirect()->route('roles.index')
+            ->with('status', "Role '{$role->name}' created with " . count($data['permissions'] ?? []) . ' permission(s).');
+    }
+
+    public function edit(Role $role)
+    {
+        return view('roles.form', [
+            'role' => $role,
+            'groups' => $this->permissionGroups(),
+            'assigned' => old('permissions', $role->permissions->pluck('name')->all()),
+        ]);
+    }
+
+    public function update(Request $request, Role $role)
+    {
+        $isProtected = in_array($role->name, self::PROTECTED_ROLES, true);
+
+        $data = $request->validate([
+            'name' => [
+                'required', 'string', 'min:3', 'max:50',
+                'regex:/^[a-z0-9]+(?:[ _-][a-z0-9]+)*$/',
+                Rule::unique('roles', 'name')->ignore($role->id),
+            ],
+            'permissions' => ['nullable', 'array'],
+            'permissions.*' => ['string', Rule::exists('permissions', 'name')],
+        ]);
+
+        if ($isProtected && Str::slug($data['name'], ' ') !== $role->name) {
+            return back()->withInput()->with('error', 'The admin role cannot be renamed.');
+        }
+
+        if (! $isProtected) {
+            $role->name = Str::slug($data['name'], ' ');
+            $role->save();
+        }
+
+        $role->syncPermissions($data['permissions'] ?? []);
+
+        return redirect()->route('roles.index')
+            ->with('status', "Role '{$role->name}' updated.");
+    }
+
+    public function destroy(Role $role)
+    {
+        if (in_array($role->name, self::PROTECTED_ROLES, true)) {
+            return back()->with('error', 'The admin role cannot be deleted.');
+        }
+
+        if ($role->users()->exists()) {
+            $count = $role->users()->count();
+
+            return back()->with('error', "This role is still assigned to {$count} user(s). Reassign them first.");
+        }
+
+        $name = $role->name;
+        $role->delete();
+
+        return redirect()->route('roles.index')->with('status', "Role '{$name}' deleted.");
+    }
+
+    /**
+     * Permissions grouped by the noun they act on: "manage modules",
+     * "assign modules" and "manage lessons" become Modules / Lessons.
+     */
+    private function permissionGroups()
+    {
+        return Permission::orderBy('name')->get()
+            ->groupBy(fn ($permission) => Str::headline(Str::afterLast($permission->name, ' ')));
+    }
+}
+
+
+===== KnowledgeFileController.php =====
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\KnowledgeFile;
+use App\Models\Department;
+use App\Models\TrainingModule;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Storage;
+
+class KnowledgeFileController extends Controller
+{
+    public function __construct()
+    {
+        $this->middleware('permission:manage knowledge')->except(['index', 'download']);
+    }
+
+    public function index(Request $request)
+    {
+        $user = $request->user();
+
+        $query = KnowledgeFile::with(['uploader', 'department', 'module'])->latest();
+        
+        if ($search = $request->get('search')) {
+            $query->where(function($q) use ($search) {
+                $q->where('title', 'like', "%{$search}%")
+                  ->orWhere('description', 'like', "%{$search}%");
+            });
+        }
+
+        // Optional filters
+        $departmentId = $request->integer('department_id');
+        $moduleId = $request->integer('module_id');
+
+        if ($departmentId) {
+            $query->where('department_id', $departmentId);
+        }
+
+        if ($moduleId) {
+            $query->where('training_module_id', $moduleId);
+        }
+        
+        $files = $query->paginate(10)->appends([
+            'search' => $search,
+            'department_id' => $departmentId,
+            'module_id' => $moduleId,
+        ]);
+
+        $departments = Department::orderBy('name')->get();
+        $modules = TrainingModule::orderBy('title')->get();
+
+        return view('knowledge.index', compact('files', 'departments', 'modules', 'departmentId', 'moduleId'));
+    }
+
+    public function create()
+    {
+        $departments = Department::orderBy('name')->get();
+        $modules = TrainingModule::orderBy('title')->get();
+
+        return view('knowledge.create', compact('departments', 'modules'));
+    }
+
+    public function store(Request $request)
+    {
+        $data = $request->validate([
+            'title' => ['required', 'string', 'max:255'],
+            'description' => ['nullable', 'string'],
+            'file' => ['required', 'file', 'max:5120'],
+            'department_id' => ['required', 'exists:departments,id'],
+            'training_module_id' => ['required', 'exists:training_modules,id'],
+        ]);
+
+        $path = $request->file('file')->store('knowledge');
+
+        KnowledgeFile::create([
+            'title' => $data['title'],
+            'description' => $data['description'] ?? null,
+            'file_path' => $path,
+            'uploaded_by' => $request->user()->id,
+            'department_id' => $data['department_id'],
+            'training_module_id' => $data['training_module_id'],
+        ]);
+
+        return redirect()
+            ->route('knowledge.index')
+            ->with('status', 'Knowledge file uploaded.');
+    }
+
+    public function edit(KnowledgeFile $knowledge)
+    {
+        $departments = Department::orderBy('name')->get();
+        $modules = TrainingModule::orderBy('title')->get();
+
+        return view('knowledge.edit', [
+            'knowledge' => $knowledge,
+            'departments' => $departments,
+            'modules' => $modules,
+        ]);
+    }
+
+    public function update(Request $request, KnowledgeFile $knowledge)
+    {
+        $data = $request->validate([
+            'title' => ['required', 'string', 'max:255'],
+            'description' => ['nullable', 'string'],
+            'file' => ['nullable', 'file', 'max:5120'],
+            'department_id' => ['required', 'exists:departments,id'],
+            'training_module_id' => ['required', 'exists:training_modules,id'],
+        ]);
+
+        if ($request->hasFile('file')) {
+            if (Storage::exists($knowledge->file_path)) {
+                Storage::delete($knowledge->file_path);
+            }
+
+            $knowledge->file_path = $request->file('file')->store('knowledge');
+        }
+
+        $knowledge->title = $data['title'];
+        $knowledge->description = $data['description'] ?? null;
+        $knowledge->department_id = $data['department_id'];
+        $knowledge->training_module_id = $data['training_module_id'];
+        $knowledge->save();
+
+        return redirect()
+            ->route('knowledge.index')
+            ->with('status', 'Knowledge file updated.');
+    }
+
+    public function destroy(KnowledgeFile $knowledge)
+    {
+        if (Storage::exists($knowledge->file_path)) {
+            Storage::delete($knowledge->file_path);
+        }
+
+        $knowledge->delete();
+
+        return redirect()
+            ->route('knowledge.index')
+            ->with('status', 'Knowledge file deleted.');
+    }
+
+    public function download(KnowledgeFile $knowledge)
+    {
+        if (!Storage::disk('local')->exists($knowledge->file_path)) {
+            return redirect()
+                ->back()
+                ->with('status', 'File not found.');
+        }
+
+        return Storage::disk('local')->download($knowledge->file_path, $knowledge->title);
+    }
+}
+
+
+
+===== LearningTimeController.php =====
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\AssignedModule;
+use App\Models\LearningTimeLog;
+use App\Models\Lesson;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+
+/**
+ * Receives "still here" heartbeats from lesson and module pages.
+ *
+ * Only enrolled learners are counted. If an instructor or admin browses a
+ * module, nothing is written — otherwise staff reading would show up as
+ * learner engagement in the Reports tab.
+ */
+class LearningTimeController extends Controller
+{
+    public function store(Request $request)
+    {
+        $data = $request->validate([
+            'training_module_id' => ['required', 'integer', 'exists:training_modules,id'],
+            'lesson_id' => ['nullable', 'integer'],
+            'seconds' => ['required', 'integer', 'min:1', 'max:300'],
+        ]);
+
+        $user = $request->user();
+
+        if (! $user->hasRole('learner') || $user->hasRole('admin')) {
+            return response()->json(['tracked' => false], 202);
+        }
+
+        $isEnrolled = AssignedModule::where('user_id', $user->id)
+            ->where('training_module_id', $data['training_module_id'])
+            ->exists();
+
+        if (! $isEnrolled) {
+            return response()->json(['tracked' => false], 202);
+        }
+
+        $lessonId = (int) ($data['lesson_id'] ?? 0);
+
+        if ($lessonId > 0) {
+            $belongs = Lesson::where('id', $lessonId)
+                ->where('training_module_id', $data['training_module_id'])
+                ->exists();
+
+            if (! $belongs) {
+                return response()->json(['tracked' => false], 202);
+            }
+        }
+
+        $today = now()->toDateString();
+
+        // Upsert + increment keeps one row per learner/module/lesson/day.
+        $log = LearningTimeLog::firstOrCreate(
+            [
+                'user_id' => $user->id,
+                'training_module_id' => $data['training_module_id'],
+                'lesson_id' => $lessonId,
+                'tracked_on' => $today,
+            ],
+            ['seconds' => 0]
+        );
+
+        $log->increment('seconds', (int) $data['seconds']);
+        $log->touch();
+
+        // Keep the "last active" marker on module progress in sync, so reports
+        // can show recency even for learners who only read.
+        DB::table('module_progress')
+            ->where('user_id', $user->id)
+            ->where('training_module_id', $data['training_module_id'])
+            ->update(['last_accessed_at' => now(), 'updated_at' => now()]);
+
+        return response()->json(['tracked' => true, 'total_seconds' => $log->seconds]);
+    }
+}
+
+
+===== BrandingController.php =====
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Setting;
+use App\Models\User;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Storage;
+
+/**
+ * Admin-only certificate branding: EEC logo, signatory name/title, the default
+ * signature, and a per-user signature (one per instructor) that is picked up
+ * automatically on the certificates that instructor issues.
+ */
+class BrandingController extends Controller
+{
+    public function __construct()
+    {
+        $this->middleware('role:admin');
+    }
+
+    public function index()
+    {
+        $signatories = User::role(['instructor', 'admin'])
+            ->orderBy('name')
+            ->get(['id', 'name', 'email', 'signature_path']);
+
+        return view('admin.branding', [
+            'signatoryName' => Setting::get(Setting::SIGNATORY_NAME),
+            'signatoryTitle' => Setting::get(Setting::SIGNATORY_TITLE),
+            'logoPath' => Setting::get(Setting::LOGO_PATH),
+            'signaturePath' => Setting::get(Setting::SIGNATURE_PATH),
+            'signatories' => $signatories,
+        ]);
+    }
+
+    public function update(Request $request)
+    {
+        $data = $request->validate([
+            'signatory_name' => ['nullable', 'string', 'max:120'],
+            'signatory_title' => ['nullable', 'string', 'max:120'],
+            'logo' => ['nullable', 'image', 'mimes:jpg,jpeg,png,webp', 'max:4096'],
+            'signature' => ['nullable', 'image', 'mimes:jpg,jpeg,png,webp', 'max:4096'],
+        ]);
+
+        Setting::set(Setting::SIGNATORY_NAME, $data['signatory_name'] ?? null);
+        Setting::set(Setting::SIGNATORY_TITLE, $data['signatory_title'] ?? null);
+
+        if ($request->hasFile('logo')) {
+            $this->deleteIfExists(Setting::get(Setting::LOGO_PATH));
+            Setting::set(Setting::LOGO_PATH, $request->file('logo')->store('branding', 'public'));
+        }
+
+        if ($request->hasFile('signature')) {
+            $this->deleteIfExists(Setting::get(Setting::SIGNATURE_PATH));
+            Setting::set(Setting::SIGNATURE_PATH, $request->file('signature')->store('branding', 'public'));
+        }
+
+        return redirect()->back()->with('status', 'Certificate branding saved.');
+    }
+
+    /**
+     * Attach a signature to a specific instructor. Certificates this user issues
+     * will print it instead of the default signature.
+     */
+    public function signature(Request $request, User $user)
+    {
+        $request->validate([
+            'signature' => ['required', 'image', 'mimes:jpg,jpeg,png,webp', 'max:4096'],
+        ]);
+
+        $this->deleteIfExists($user->signature_path);
+
+        $user->update([
+            'signature_path' => $request->file('signature')->store('signatures', 'public'),
+        ]);
+
+        return redirect()->back()->with('status', "Signature saved for {$user->name}.");
+    }
+
+    public function removeSignature(User $user)
+    {
+        $this->deleteIfExists($user->signature_path);
+
+        $user->update(['signature_path' => null]);
+
+        return redirect()->back()->with('status', "Signature removed for {$user->name}.");
+    }
+
+    protected function deleteIfExists(?string $path): void
+    {
+        if ($path && Storage::disk('public')->exists($path)) {
+            Storage::disk('public')->delete($path);
+        }
+    }
+}
+
+
+===== ActivityLogController.php =====
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\ActivityLog;
+use App\Models\User;
+use Illuminate\Http\Request;
+
+/**
+ * System activity feed. Admin only — instructors and learners never see it.
+ */
+class ActivityLogController extends Controller
+{
+    public function __construct()
+    {
+        $this->middleware('role:admin');
+    }
+
+    public function index(Request $request)
+    {
+        $query = ActivityLog::with('user')->latest('created_at');
+
+        if ($request->filled('user_id')) {
+            $query->where('user_id', $request->integer('user_id'));
+        }
+
+        if ($request->filled('action')) {
+            $query->where('action', 'like', '%' . $request->string('action') . '%');
+        }
+
+        if ($request->filled('from')) {
+            $query->whereDate('created_at', '>=', $request->date('from'));
+        }
+
+        if ($request->filled('to')) {
+            $query->whereDate('created_at', '<=', $request->date('to'));
+        }
+
+        $logs = $query->paginate(50)->withQueryString();
+
+        $users = User::orderBy('name')->get(['id', 'name']);
+
+        return view('admin.activity', compact('logs', 'users'));
+    }
+}
+
+
+===== DepartmentController.php =====
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Department;
+use App\Models\User;
+use Illuminate\Http\Request;
+
+class DepartmentController extends Controller
+{
+    public function __construct()
+    {
+        $this->middleware('permission:manage users');
+    }
+
+    public function index(Request $request)
+    {
+        $query = Department::with('head')->withCount(['users', 'courses'])->orderBy('name');
+
+        if ($search = $request->get('search')) {
+            $query->where(function ($query) use ($search) {
+                $query->where('name', 'like', "%{$search}%")
+                    ->orWhere('location', 'like', "%{$search}%");
+            });
+        }
+
+        $departments = $query->paginate(20)->appends(['search' => $request->get('search')]);
+        return view('departments.index', compact('departments'));
+    }
+
+    public function create()
+    {
+        $users = $this->eligibleDepartmentHeads();
+
+        return view('departments.create', compact('users'));
+    }
+
+    public function store(Request $request)
+    {
+        $data = $request->validate([
+            'name' => 'required|string|max:255|unique:departments,name',
+            'location' => ['nullable', 'string', 'max:255'],
+            'department_head_id' => ['nullable', 'integer', 'exists:users,id', $this->departmentHeadRoleRule()],
+        ]);
+
+        Department::create($data);
+
+        return redirect()->route('departments.index')->with('status', 'Department created.');
+    }
+
+    public function edit(Department $department)
+    {
+        $users = $this->eligibleDepartmentHeads();
+
+        return view('departments.edit', compact('department', 'users'));
+    }
+
+    public function show(Department $department)
+    {
+        $department->load('head')->loadCount('users');
+        $courses = $department->courses()
+            ->with('category')
+            ->withCount('assignments')
+            ->orderBy('title')
+            ->paginate(10);
+
+        return view('departments.show', compact('department', 'courses'));
+    }
+
+    public function update(Request $request, Department $department)
+    {
+        $data = $request->validate([
+            'name' => 'required|string|max:255|unique:departments,name,' . $department->id,
+            'location' => ['nullable', 'string', 'max:255'],
+            'department_head_id' => ['nullable', 'integer', 'exists:users,id', $this->departmentHeadRoleRule()],
+        ]);
+
+        $department->update($data);
+
+        return redirect()->route('departments.index')->with('status', 'Department updated.');
+    }
+
+    public function destroy(Department $department)
+    {
+        $department->delete();
+        return redirect()->route('departments.index')->with('status', 'Department deleted.');
+    }
+
+    private function eligibleDepartmentHeads()
+    {
+        return User::role(['instructor', 'instructor_manager'])
+            ->whereDoesntHave('roles', fn ($query) => $query->where('name', 'learner'))
+            ->orderBy('name')
+            ->get(['id', 'name', 'email']);
+    }
+
+    private function departmentHeadRoleRule(): \Closure
+    {
+        return function ($attribute, $value, $fail) {
+            $eligible = User::whereKey($value)
+                ->whereHas('roles', fn ($query) => $query->whereIn('name', ['instructor', 'instructor_manager']))
+                ->whereDoesntHave('roles', fn ($query) => $query->where('name', 'learner'))
+                ->exists();
+
+            if (! $eligible) {
+                $fail(__('The department head must be an instructor or instructor manager.'));
+            }
+        };
+    }
+}
+
+
+===== NotificationController.php =====
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Http\Request;
+
+class NotificationController extends Controller
+{
+    public function index(Request $request)
+    {
+        $query = auth()->user()->notifications()->latest();
+        
+        if ($search = $request->get('search')) {
+            $query->where('data->message', 'like', "%{$search}%");
+        }
+        
+        $notifications = $query->paginate(20)->appends(['search' => $search]);
+
+        return view('notifications.index', compact('notifications'));
+    }
+
+    /**
+     * Open a notification: mark it read, then send the reader to whatever the
+     * notification is about (a lesson, an approval queue, a certificate...).
+     */
+    public function open($id)
+    {
+        $notification = auth()->user()
+            ->notifications()
+            ->findOrFail($id);
+
+        $notification->markAsRead();
+
+        $url = \App\Support\NotificationUrl::for($notification->data, auth()->user());
+
+        return redirect()->to($url ?? route('notifications.index'));
+    }
+
+    public function markAsRead($id)
+    {
+        $notification = auth()->user()
+            ->notifications()
+            ->findOrFail($id);
+
+        $notification->markAsRead();
+
+        return redirect()->back()->with('status', 'Notification marked as read');
+    }
+
+    public function markAllAsRead()
+    {
+        auth()->user()->unreadNotifications->markAsRead();
+
+        return redirect()->back()->with('status', 'All notifications marked as read');
+    }
+
+    public function getUnread()
+    {
+        $user = auth()->user();
+        $notifications = $user
+            ->unreadNotifications()
+            ->latest()
+            ->take(10)
+            ->get()
+            ->map(fn ($notification) => [
+                'id' => $notification->id,
+                'message' => $notification->data['message'] ?? 'New notification',
+                'time' => $notification->created_at?->diffForHumans(),
+                'open_url' => route('notifications.open', $notification->id),
+            ]);
+
+        return response()->json([
+            'notifications' => $notifications,
+            'count' => $user->unreadNotifications()->count(),
+        ]);
+    }
+}
+
+
+===== ProfileController.php =====
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Http\Requests\ProfileUpdateRequest;
+use App\Services\LearningHistoryService;
+use Illuminate\Http\RedirectResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Redirect;
+use Illuminate\View\View;
+
+class ProfileController extends Controller
+{
+    /**
+     * Display the user's profile form.
+     */
+    public function edit(Request $request): View
+    {
+        $user = $request->user();
+        $learning = app(LearningHistoryService::class);
+
+        return view('profile.edit', [
+            'user' => $user,
+            // A short history sits on the profile itself; the full record has
+            // its own page.
+            'history' => $learning->summary($user, 5),
+            'timePerCourse' => $learning->timePerCourse($user),
+            'weeklyActivity' => $learning->weeklyActivity($user),
+            'certificates' => $learning->certificates($user),
+        ]);
+    }
+
+    /**
+     * The learner's full learning history: completed courses, the courses in
+     * progress and the enrolment requests still waiting on an instructor.
+     */
+    public function history(Request $request): View
+    {
+        return view('profile.history', [
+            'user' => $request->user(),
+            'history' => app(LearningHistoryService::class)->summary($request->user()),
+        ]);
+    }
+
+    /**
+     * Update the user's profile information.
+     */
+    public function update(ProfileUpdateRequest $request): RedirectResponse
+    {
+        $request->user()->fill($request->validated());
+
+        if ($request->user()->isDirty('email')) {
+            $request->user()->email_verified_at = null;
+        }
+
+        $request->user()->save();
+
+        return Redirect::route('profile.edit')->with('status', 'profile-updated');
+    }
+
+    /**
+     * Delete the user's account.
+     */
+    public function destroy(Request $request): RedirectResponse
+    {
+        $request->validateWithBag('userDeletion', [
+            'password' => ['required', 'current_password'],
+        ]);
+
+        $user = $request->user();
+
+        Auth::logout();
+
+        $user->delete();
+
+        $request->session()->invalidate();
+        $request->session()->regenerateToken();
+
+        return Redirect::to('/');
+    }
+}
+
+
+===== SsoController.php =====
+
+===== CategoryController.php =====
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Category;
+use Illuminate\Http\Request;
+
+class CategoryController extends Controller
+{
+    public function __construct()
+    {
+        $this->middleware('permission:manage modules');
+    }
+
+    public function index(Request $request)
+    {
+        $query = Category::orderBy('name');
+        
+        if ($search = $request->get('search')) {
+            $query->where('name', 'like', "%{$search}%");
+        }
+        
+        $categories = $query->paginate(20)->appends(['search' => $search]);
+        return view('categories.index', compact('categories'));
+    }
+
+    public function create()
+    {
+        return view('categories.create');
+    }
+
+    public function store(Request $request)
+    {
+        $data = $request->validate([
+            'name' => ['required', 'string', 'max:255'],
+            'description' => ['nullable', 'string'],
+        ]);
+
+        Category::create($data);
+
+        return redirect()->route('categories.index')->with('status', 'Category created.');
+    }
+
+    public function edit(Category $category)
+    {
+        return view('categories.edit', compact('category'));
+    }
+
+    public function update(Request $request, Category $category)
+    {
+        $data = $request->validate([
+            'name' => ['required', 'string', 'max:255'],
+            'description' => ['nullable', 'string'],
+        ]);
+
+        $category->update($data);
+
+        return redirect()->route('categories.index')->with('status', 'Category updated.');
+    }
+
+    public function destroy(Category $category)
+    {
+        // Optionally: prevent deletion if modules exist
+        if ($category->modules()->count() > 0) {
+            return redirect()->route('categories.index')->with('error', 'Cannot delete category with modules.');
+        }
+
+        $category->delete();
+
+        return redirect()->route('categories.index')->with('status', 'Category deleted.');
+    }
+}
+
+
+===== QuestionController.php =====
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Question;
+use App\Models\QuestionOption;
+use App\Models\Quiz;
+use App\Models\UserAnswer;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Schema;
+
+class QuestionController extends Controller
+{
+    public function __construct()
+    {
+        // Allow instructors and admins (or users with manage quizzes permission)
+        $this->middleware(function ($request, $next) {
+            $user = $request->user();
+            if (!$user) return abort(403);
+            if (!$user->hasRole('instructor') && !$user->hasRole('admin') && !$user->can('manage quizzes')) {
+                abort(403);
+            }
+            return $next($request);
+        });
+    }
+
+    public function store(Request $request, Quiz $quiz)
+    {
+        $data = $request->validate([
+            'question' => ['required', 'string', 'max:2000'],
+            'points' => ['required', 'integer', 'min:0'],
+            'type' => ['required', 'in:mcq,short'],
+            'options' => ['nullable', 'array'],
+            'options.*' => ['nullable', 'string', 'max:1000'],
+            'correct_option_index' => ['nullable', 'integer'],
+        ]);
+
+        $question = Question::create([
+            'quiz_id' => $quiz->id,
+            'question' => $data['question'],
+            'points' => $data['points'],
+        ]);
+
+        if ($data['type'] === 'mcq') {
+            $options = $data['options'] ?? [];
+            $correctIndex = isset($data['correct_option_index']) ? (int) $data['correct_option_index'] : null;
+
+            foreach ($options as $idx => $optText) {
+                if (is_null($optText) || trim($optText) === '') continue;
+                $isCorrect = $correctIndex !== null && (int) $idx === $correctIndex;
+                QuestionOption::create([
+                    'question_id' => $question->id,
+                    'option_text' => $optText,
+                    'is_correct' => $isCorrect,
+                ]);
+            }
+        }
+
+        return redirect()->route('quizzes.edit', $quiz)->with('status', 'Question added.');
+    }
+
+    public function destroy(Question $question)
+    {
+        $quiz = $question->quiz;
+        $question->options()->delete();
+        $question->delete();
+
+        return redirect()->route('quizzes.edit', $quiz)->with('status', 'Question removed.');
+    }
+
+    /**
+     * Grade a user's short answer
+     */
+    public function gradeAnswer(Request $request, UserAnswer $answer)
+    {
+        $user = $request->user();
+        if (!$user->hasRole('instructor') && !$user->hasRole('admin') && !$user->can('manage quizzes')) {
+            abort(403);
+        }
+
+        $data = $request->validate([
+            'points_awarded' => ['required', 'integer', 'min:0'],
+        ]);
+
+        // Only update grading columns if they exist in the table
+        if (Schema::hasColumn('user_answers', 'points_awarded')) {
+            $answer->points_awarded = $data['points_awarded'];
+        }
+        if (Schema::hasColumn('user_answers', 'is_graded')) {
+            $answer->is_graded = true;
+        }
+        $answer->save();
+
+        return redirect()->back()->with('status', 'Answer graded.');
+    }
+}
+
+
+===== DashboardController.php =====
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\ActivityLog;
+use App\Models\AssignedModule;
+use App\Models\Certificate;
+use App\Models\Department;
+use App\Models\EnrollmentRequest;
+use App\Models\KnowledgeFile;
+use App\Models\LearningTimeLog;
+use App\Models\Lesson;
+use App\Models\LessonCompletion;
+use App\Models\ModuleProgress;
+use App\Models\QuizAttempt;
+use App\Models\Quiz;
+use App\Models\TrainingModule;
+use App\Models\User;
+use App\Models\UserAnswer;
+use App\Models\ModuleCompletionApproval;
+use App\Models\RetakeRequest;
+use App\Services\DashboardAnalyticsService;
+use App\Services\InstructorInsightsService;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Pagination\LengthAwarePaginator;
+
+class DashboardController extends Controller
+{
+    public function __invoke()
+    {
+        $user = auth()->user();
+
+        if ($user->hasRole('admin')) {
+            return $this->adminDashboard();
+        }
+
+        $isRealAdmin = $user->hasRole('admin');
+        $isInstructor = $user->hasAnyRole(['instructor', 'instructor_manager']);
+
+        $managedAssignments = collect();
+        $managedModuleIds = collect();
+        $managedLearnerIds = collect();
+        $instructorInsights = null;
+
+        if ($isInstructor && !$isRealAdmin) {
+            $insights = app(InstructorInsightsService::class);
+
+            $managedAssignments = AssignedModule::where('assigned_by', $user->id)
+                ->get(['id', 'training_module_id', 'user_id']);
+
+            // A course belongs to an instructor when they created it, advise it,
+            // or enrolled learners into it — not only when they pressed "assign".
+            $managedModuleIds = collect($insights->managedModuleIds($user));
+
+            $managedLearnerIds = AssignedModule::whereIn('training_module_id', $managedModuleIds->all())
+                ->pluck('user_id')
+                ->unique()
+                ->values();
+        }
+        $departmentData = ($departmentData ?? collect())->values();
+
+        $learnerModuleIds = $user->assignedModules()->pluck('training_module_id')->unique();
+
+        // Instructors see their teaching dashboard as soon as they own a course,
+        // even before anyone is enrolled in it.
+        $showReports = $isRealAdmin || ($isInstructor && $managedModuleIds->isNotEmpty());
+
+        $managedModuleIdArray = $managedModuleIds->all();
+        $managedLearnerIdArray = $managedLearnerIds->all();
+        $learnerModuleIdArray = $learnerModuleIds->all();
+
+        // Role-aware Statistics
+        if ($isRealAdmin) {
+            $stats = [
+                'total_modules' => TrainingModule::count(),
+                'published_modules' => TrainingModule::where('status', 'published')->count(),
+                'total_lessons' => Lesson::count(),
+                'total_quizzes' => Quiz::count(),
+                'total_questions' => \App\Models\Question::count(),
+                'total_knowledge_files' => KnowledgeFile::count(),
+                'total_users' => User::count(),
+                'total_assignments' => AssignedModule::count(),
+                'total_certificates' => Certificate::whereHas('user', fn ($query) => $query->role('learner'))->count(),
+            ];
+        } elseif ($showReports && $isInstructor) {
+            $stats = [
+                'total_modules' => TrainingModule::whereIn('id', $managedModuleIdArray)->count(),
+                'published_modules' => TrainingModule::whereIn('id', $managedModuleIdArray)->where('status', 'published')->count(),
+                'total_lessons' => Lesson::whereIn('training_module_id', $managedModuleIdArray)->count(),
+                'total_quizzes' => Quiz::whereIn('training_module_id', $managedModuleIdArray)->count(),
+                'total_questions' => \App\Models\Question::whereHas('quiz', function ($query) use ($managedModuleIdArray) {
+                    $query->whereIn('training_module_id', $managedModuleIdArray);
+                })->count(),
+                'total_knowledge_files' => KnowledgeFile::where('uploaded_by', $user->id)->count(),
+                'total_users' => count($managedLearnerIdArray),
+                'total_assignments' => $managedAssignments->count(),
+                'total_certificates' => Certificate::whereIn('user_id', $managedLearnerIdArray)
+                    ->whereIn('training_module_id', $managedModuleIdArray)
+                    ->count(),
+            ];
+        } else {
+            $stats = [
+                'total_modules' => count($learnerModuleIdArray),
+                'published_modules' => TrainingModule::whereIn('id', $learnerModuleIdArray)->where('status', 'published')->count(),
+                'total_lessons' => Lesson::whereIn('training_module_id', $learnerModuleIdArray)->count(),
+                'total_quizzes' => Quiz::whereIn('training_module_id', $learnerModuleIdArray)->count(),
+                'total_questions' => \App\Models\Question::whereHas('quiz', function ($query) use ($learnerModuleIdArray) {
+                    $query->whereIn('training_module_id', $learnerModuleIdArray);
+                })->count(),
+                'total_knowledge_files' => KnowledgeFile::where('uploaded_by', $user->id)->count(),
+                'total_users' => 1,
+                'total_assignments' => $user->assignedModules()->count(),
+                'total_certificates' => $user->certificates()->count(),
+            ];
+        }
+
+        // User-specific statistics (for learners)
+        $userStats = [];
+        // Show learner stats if they are NOT showing reports (pure learner) 
+        // OR if they are an instructor who also wants to see their own progress?
+        // For now, let's keep the existing logic: if not admin/instructor, show user stats.
+        // But wait, an instructor might want to see their own learning too.
+        // The previous logic was: if (!$isAdmin) { ... }
+        // Let's stick to: if (!$showReports) { ... } or maybe separate them.
+        // The user said "if he is not enrolled... he dont need to see reports".
+        // This implies if he IS enrolled (as learner?), he sees learner stats?
+        // Let's keep it simple: If showReports is false, show userStats.
+        
+        if (!$showReports) {
+            $userStats = [
+                'my_assignments' => $user->assignedModules()->count(),
+                'completed_modules' => $user->progress()->where('percentage', 100)->count(),
+                'in_progress_modules' => $user->progress()->where('percentage', '<', 100)->where('percentage', '>', 0)->count(),
+                'my_certificates' => $user->certificates()->count(),
+                'quizzes_taken' => UserAnswer::where('user_id', $user->id)
+                    ->distinct('question_id')
+                    ->join('questions', 'user_answers.question_id', '=', 'questions.id')
+                    ->distinct('questions.quiz_id')
+                    ->count(),
+            ];
+        }
+
+        // Admin/Instructor Statistics
+        $adminStats = [];
+        if ($showReports) {
+            if ($isRealAdmin) {
+                $adminStats['users_assigned_to_modules'] = AssignedModule::distinct('user_id')->count('user_id');
+
+                $adminStats['users_per_module'] = TrainingModule::withCount('assignments')
+                    ->get()
+                    ->map(function ($module) {
+                        return [
+                            'module_id' => $module->id,
+                            'module' => $module->title,
+                            'users_count' => $module->assignments_count,
+                        ];
+                    })
+                    ->sortByDesc('users_count')
+                    ->take(10)
+                    ->values();
+
+                $adminStats['certified_users'] = Certificate::whereHas('user', fn ($query) => $query->role('learner'))
+                    ->distinct('user_id')->count('user_id');
+                $adminStats['total_questions_answered'] = UserAnswer::count();
+
+                $adminStats['quizzes_completed'] = DB::table('user_answers')
+                    ->join('questions', 'user_answers.question_id', '=', 'questions.id')
+                    ->join('quizzes', 'questions.quiz_id', '=', 'quizzes.id')
+                    ->select('quizzes.id', 'quizzes.title', DB::raw('COUNT(DISTINCT user_answers.user_id) as completed_count'))
+                    ->groupBy('quizzes.id', 'quizzes.title')
+                    ->orderByDesc('completed_count')
+                    ->take(10)
+                    ->get();
+
+                $adminStats['module_completions'] = ModuleProgress::query()
+                    ->enrolledOnly()
+                    ->completed()
+                    ->select('training_module_id', DB::raw('COUNT(*) as completion_count'))
+                    ->groupBy('training_module_id')
+                    ->get()
+                    ->map(function ($progress) {
+                        $module = TrainingModule::find($progress->training_module_id);
+                        return [
+                            'module_id' => $progress->training_module_id,
+                            'module' => $module->title ?? 'Unknown',
+                            'completions' => $progress->completion_count,
+                        ];
+                    })
+                    ->sortByDesc('completions')
+                    ->take(10)
+                    ->values();
+
+                $adminStats['recent_assignments'] = AssignedModule::with(['user', 'module'])
+                    ->latest()
+                    ->take(10)
+                    ->get();
+
+                $adminStats['recent_certificates'] = Certificate::with(['user', 'module'])
+                    ->whereHas('user', fn ($query) => $query->role('learner'))
+                    ->latest()
+                    ->take(10)
+                    ->get();
+
+                $adminStats['users_by_role'] = DB::table('model_has_roles')
+                    ->join('roles', 'model_has_roles.role_id', '=', 'roles.id')
+                    ->select('roles.name as role', DB::raw('COUNT(*) as count'))
+                    ->groupBy('roles.name')
+                    ->get()
+                    ->map(function ($stat) {
+                        return [
+                            'role' => $stat->role,
+                            'count' => $stat->count,
+                        ];
+                    })
+                    ->values();
+
+                $adminStats['module_progress_overview'] = ModuleProgress::query()
+                    ->enrolledOnly()
+                    ->select(
+                        DB::raw('AVG(percentage) as avg_progress'),
+                        DB::raw('COUNT(CASE WHEN percentage = 100 THEN 1 END) as completed'),
+                        DB::raw('COUNT(CASE WHEN percentage > 0 AND percentage < 100 THEN 1 END) as in_progress'),
+                        DB::raw('COUNT(CASE WHEN percentage = 0 THEN 1 END) as not_started')
+                    )
+                    ->first();
+
+                $adminStats['top_modules'] = TrainingModule::withCount(['assignments', 'lessons', 'quizzes'])
+                    ->with(['category'])
+                    ->get()
+                    ->map(function ($module) {
+                        $completions = ModuleProgress::where('training_module_id', $module->id)
+                            ->enrolledOnly()
+                            ->completed()
+                            ->count();
+                        $assignments = $module->assignments_count;
+                        $completion_rate = $assignments > 0 ? min(100, ($completions / $assignments) * 100) : 0;
+
+                        return [
+                            'module_id' => $module->id,
+                            'title' => $module->title,
+                            'category' => $module->category->name ?? 'Uncategorized',
+                            'assignments' => $assignments,
+                            'completions' => $completions,
+                            'completion_rate' => round($completion_rate, 1),
+                            'lessons_count' => $module->lessons_count,
+                            'quizzes_count' => $module->quizzes_count,
+                            'status' => $module->status,
+                        ];
+                    })
+                    ->sortByDesc('completion_rate')
+                    ->take(10)
+                    ->values();
+            } else {
+                $adminStats['users_assigned_to_modules'] = count($managedLearnerIdArray);
+
+                $adminStats['users_per_module'] = TrainingModule::whereIn('id', $managedModuleIdArray)
+                    ->withCount([
+                        'assignments as instructor_assignments_count' => function ($query) use ($user) {
+                            $query->where('assigned_by', $user->id);
+                        },
+                    ])
+                    ->get()
+                    ->map(function ($module) {
+                        return [
+                            'module_id' => $module->id,
+                            'module' => $module->title,
+                            'users_count' => $module->instructor_assignments_count,
+                        ];
+                    })
+                    ->sortByDesc('users_count')
+                    ->take(10)
+                    ->values();
+
+                $adminStats['certified_users'] = Certificate::whereIn('user_id', $managedLearnerIdArray)
+                    ->whereIn('training_module_id', $managedModuleIdArray)
+                    ->distinct('user_id')
+                    ->count('user_id');
+
+                $adminStats['total_questions_answered'] = UserAnswer::whereIn('user_id', $managedLearnerIdArray)->count();
+
+                $adminStats['quizzes_completed'] = DB::table('user_answers')
+                    ->join('questions', 'user_answers.question_id', '=', 'questions.id')
+                    ->join('quizzes', 'questions.quiz_id', '=', 'quizzes.id')
+                    ->whereIn('user_answers.user_id', $managedLearnerIdArray)
+                    ->whereIn('quizzes.training_module_id', $managedModuleIdArray)
+                    ->select('quizzes.id', 'quizzes.title', DB::raw('COUNT(DISTINCT user_answers.user_id) as completed_count'))
+                    ->groupBy('quizzes.id', 'quizzes.title')
+                    ->orderByDesc('completed_count')
+                    ->take(10)
+                    ->get();
+
+                $adminStats['module_completions'] = ModuleProgress::query()
+                    ->enrolledOnly()
+                    ->completed()
+                    ->whereIn('training_module_id', $managedModuleIdArray)
+                    ->whereIn('user_id', $managedLearnerIdArray)
+                    ->select('training_module_id', DB::raw('COUNT(*) as completion_count'))
+                    ->groupBy('training_module_id')
+                    ->get()
+                    ->map(function ($progress) {
+                        $module = TrainingModule::find($progress->training_module_id);
+                        return [
+                            'module_id' => $progress->training_module_id,
+                            'module' => $module->title ?? 'Unknown',
+                            'completions' => $progress->completion_count,
+                        ];
+                    })
+                    ->sortByDesc('completions')
+                    ->take(10)
+                    ->values();
+
+                $adminStats['recent_assignments'] = AssignedModule::with(['user', 'module'])
+                    ->where('assigned_by', $user->id)
+                    ->latest()
+                    ->take(10)
+                    ->get();
+
+                // Instructors only ever see the certificates they signed off,
+                // never the institute-wide list.
+                $adminStats['recent_certificates'] = Certificate::with(['user', 'module'])
+                    ->where('issued_by', $user->id)
+                    ->latest('issued_at')
+                    ->take(10)
+                    ->get();
+
+                $adminStats['users_by_role'] = DB::table('model_has_roles')
+                    ->join('roles', 'model_has_roles.role_id', '=', 'roles.id')
+                    ->whereIn('model_has_roles.model_id', $managedLearnerIdArray)
+                    ->select('roles.name as role', DB::raw('COUNT(*) as count'))
+                    ->groupBy('roles.name')
+                    ->get()
+                    ->map(function ($stat) {
+                        return [
+                            'role' => $stat->role,
+                            'count' => $stat->count,
+                        ];
+                    })
+                    ->values();
+
+                $adminStats['module_progress_overview'] = ModuleProgress::whereIn('training_module_id', $managedModuleIdArray)
+                    ->whereIn('user_id', $managedLearnerIdArray)
+                    ->select(
+                        DB::raw('AVG(percentage) as avg_progress'),
+                        DB::raw('COUNT(CASE WHEN percentage = 100 THEN 1 END) as completed'),
+                        DB::raw('COUNT(CASE WHEN percentage > 0 AND percentage < 100 THEN 1 END) as in_progress'),
+                        DB::raw('COUNT(CASE WHEN percentage = 0 THEN 1 END) as not_started')
+                    )
+                    ->first();
+
+                $adminStats['top_modules'] = TrainingModule::whereIn('id', $managedModuleIdArray)
+                    ->with(['category'])
+                    ->withCount([
+                        'lessons',
+                        'quizzes',
+                        'assignments as instructor_assignments_count' => function ($query) use ($user) {
+                            $query->where('assigned_by', $user->id);
+                        },
+                    ])
+                    ->get()
+                    ->map(function ($module) use ($managedLearnerIdArray) {
+                        $completions = ModuleProgress::where('training_module_id', $module->id)
+                            ->whereIn('user_id', $managedLearnerIdArray)
+                            ->enrolledOnly()
+                            ->completed()
+                            ->count();
+                        $assignments = $module->instructor_assignments_count;
+                        $completion_rate = $assignments > 0 ? min(100, ($completions / $assignments) * 100) : 0;
+
+                        return [
+                            'module_id' => $module->id,
+                            'title' => $module->title,
+                            'category' => $module->category->name ?? 'Uncategorized',
+                            'assignments' => $assignments,
+                            'completions' => $completions,
+                            'completion_rate' => round($completion_rate, 1),
+                            'lessons_count' => $module->lessons_count,
+                            'quizzes_count' => $module->quizzes_count,
+                            'status' => $module->status,
+                        ];
+                    })
+                    ->sortByDesc('completion_rate')
+                    ->take(10)
+                    ->values();
+            }
+        }
+
+        // Recent modules tailored per role
+        if ($isRealAdmin) {
+            $recentModules = TrainingModule::with(['category', 'creator'])
+                ->withCount(['lessons', 'quizzes', 'assignments'])
+                ->latest()
+                ->take(5)
+                ->get();
+        } elseif ($showReports && $isInstructor) {
+            $recentModules = TrainingModule::whereIn('id', $managedModuleIdArray)
+                ->with(['category', 'creator'])
+                ->withCount([
+                    'lessons',
+                    'quizzes',
+                    'assignments as assignments_count' => function ($query) use ($user) {
+                        $query->where('assigned_by', $user->id);
+                    },
+                ])
+                ->latest()
+                ->take(5)
+                ->get();
+        } else {
+            $recentModules = TrainingModule::whereIn('id', $learnerModuleIdArray)
+                ->with(['category', 'creator'])
+                ->withCount(['lessons', 'quizzes'])
+                ->latest()
+                ->take(5)
+                ->get();
+        }
+
+        // Recent knowledge files
+        if ($isRealAdmin) {
+            $recentKnowledge = KnowledgeFile::with('uploader')
+                ->latest()
+                ->take(5)
+                ->get();
+        } else {
+            $recentKnowledge = KnowledgeFile::with('uploader')
+                ->where('uploaded_by', $user->id)
+                ->latest()
+                ->take(5)
+                ->get();
+        }
+
+        // User's assignments
+        $assignments = $user->assignedModules()
+            ->with('module')
+            ->latest()
+            ->take(5)
+            ->get();
+
+        // User's certificates
+        $certificates = $user->certificates()
+            ->with('module')
+            ->latest()
+            ->take(5)
+            ->get();
+
+        // User's progress
+        $userProgress = $user->progress()
+            ->with('module')
+            ->orderBy('percentage', 'desc')
+            ->take(5)
+            ->get();
+        // Chart Data (Quiz Attempts)
+        if ($isRealAdmin) {
+            $relevantQuizIds = Quiz::pluck('id');
+            $attempts = \App\Models\QuizAttempt::whereHas('user', function ($query) {
+                $query->role('learner');
+            })->whereNotNull('submitted_at')->whereIn('quiz_id', $relevantQuizIds)->get();
+        } elseif ($showReports && $isInstructor) {
+            $relevantQuizIds = Quiz::whereIn('training_module_id', $managedModuleIdArray)->pluck('id');
+            $attempts = \App\Models\QuizAttempt::whereIn('user_id', $managedLearnerIdArray)
+                ->whereNotNull('submitted_at')
+                ->whereIn('quiz_id', $relevantQuizIds)
+                ->get();
+        } else {
+            $relevantQuizIds = Quiz::whereIn('training_module_id', $learnerModuleIdArray)->pluck('id');
+            $attempts = \App\Models\QuizAttempt::where('user_id', $user->id)
+                ->whereNotNull('submitted_at')
+                ->whereIn('quiz_id', $relevantQuizIds)
+                ->get();
+        }
+
+        $passedCount = $attempts->where('status', 'passed')->count();
+        $failedCount = $attempts->where('status', 'failed')->count();
+        $totalAttempts = $attempts->count();
+        
+        $takenQuizIds = $attempts->pluck('quiz_id')->unique();
+        $notStartedCount = max($relevantQuizIds->count() - $takenQuizIds->count(), 0);
+
+        $chartData = [
+            'taken' => $totalAttempts,
+            'passed' => $passedCount,
+            'failed' => $failedCount,
+            'not_started' => $notStartedCount, 
+        ];
+
+        // Enrollment Chart Data (for bar chart)
+        // Show modules, categories, and lessons enrolled by users
+        if ($isRealAdmin) {
+            $enrollmentData = [
+                'modules' => AssignedModule::whereHas('user', function ($q) {
+                    $q->role('learner');
+                })->distinct('training_module_id')->count('training_module_id'),
+                'categories' => \App\Models\Category::whereHas('modules.assignments.user', function ($q) {
+                    $q->role('learner');
+                })->count(),
+                'lessons' => \App\Models\LessonCompletion::whereHas('user', function ($q) {
+                    $q->role('learner');
+                })->distinct('lesson_id')->count('lesson_id'),
+            ];
+        } elseif ($showReports && $isInstructor) {
+            $enrollmentData = [
+                'modules' => count($managedModuleIdArray),
+                'categories' => \App\Models\Category::whereHas('modules', function ($q) use ($managedModuleIdArray) {
+                    $q->whereIn('id', $managedModuleIdArray);
+                })->count(),
+                'lessons' => \App\Models\LessonCompletion::whereIn('user_id', $managedLearnerIdArray)
+                    ->whereIn('training_module_id', $managedModuleIdArray)
+                    ->where('status', 'approved')
+                    ->distinct('lesson_id')
+                    ->count('lesson_id'),
+            ];
+        } else {
+            $enrollmentData = [
+                'modules' => $user->assignedModules()->count(),
+                'categories' => \App\Models\Category::whereHas('modules.assignments', function ($q) use ($user) {
+                    $q->where('user_id', $user->id);
+                })->count(),
+                'lessons' => \App\Models\LessonCompletion::where('user_id', $user->id)
+                    ->where('status', 'approved')
+                    ->distinct('lesson_id')
+                    ->count('lesson_id'),
+            ];
+        }
+
+        // Department Chart Data (users per department)
+        if ($isRealAdmin) {
+            $departmentData = \App\Models\Department::withCount(['users' => function ($q) {
+                $q->role('learner');
+            }])->get()->map(function ($dept) {
+                return [
+                    'name' => $dept->name,
+                    'count' => $dept->users_count,
+                ];
+            });
+        } elseif ($showReports && $isInstructor) {
+            if (empty($managedLearnerIdArray)) {
+                $departmentData = collect();
+            } else {
+                $departmentData = \App\Models\Department::whereHas('users', function ($q) use ($managedLearnerIdArray) {
+                    $q->whereIn('users.id', $managedLearnerIdArray);
+                })->withCount(['users as learners_count' => function ($q) use ($managedLearnerIdArray) {
+                    $q->whereIn('users.id', $managedLearnerIdArray);
+                }])->get()->map(function ($dept) {
+                    return [
+                        'name' => $dept->name,
+                        'count' => $dept->learners_count,
+                    ];
+                });
+            }
+        } else {
+            $departmentData = collect([
+                [
+                    'name' => $user->department->name ?? 'Unassigned',
+                    'count' => 1,
+                ],
+            ]);
+        }
+
+        // Top learners by quiz score (month & quarter)
+        $topLearnersMonth = collect();
+        $topLearnersQuarter = collect();
+
+        if ($isRealAdmin || ($showReports && $isInstructor)) {
+            $baseQuizAttemptQuery = QuizAttempt::with(['user', 'quiz.module'])->whereNotNull('submitted_at');
+
+            if ($isRealAdmin) {
+                $learnerFilter = function ($q) {
+                    $q->role('learner');
+                };
+            } else {
+                $managedLearnerIdArray = $managedLearnerIds->all();
+                $managedModuleIdArray = $managedModuleIds->all();
+
+                $baseQuizAttemptQuery = $baseQuizAttemptQuery
+                    ->whereIn('user_id', $managedLearnerIdArray)
+                    ->whereHas('quiz', function ($q) use ($managedModuleIdArray) {
+                        $q->whereIn('training_module_id', $managedModuleIdArray);
+                    });
+
+                $learnerFilter = null;
+            }
+
+            // Helper closure to get top learners for a given period
+            $computeTopLearners = function (string $period) use ($baseQuizAttemptQuery, $learnerFilter) {
+                $startDate = match ($period) {
+                    'month' => now()->subMonth(),
+                    'quarter' => now()->subMonths(3),
+                    default => now()->subMonth(),
+                };
+
+                $query = clone $baseQuizAttemptQuery;
+
+                $query->where('created_at', '>=', $startDate);
+
+                if ($learnerFilter) {
+                    $query->whereHas('user', $learnerFilter);
+                }
+
+                $attempts = $query->get();
+
+                // Group by user and take best score
+                $grouped = $attempts->groupBy('user_id')->map(function ($userAttempts) {
+                    $best = $userAttempts->sortByDesc('score')->first();
+                    return [
+                        'user' => $best->user,
+                        'best_score' => $best->score,
+                        'quiz_title' => $best->quiz->title ?? null,
+                        'module_title' => $best->quiz->module->title ?? null,
+                        'attempted_at' => $best->created_at,
+                    ];
+                })->values()->sortByDesc('best_score')->take(10)->values();
+
+                return $grouped;
+            };
+
+            $topLearnersMonth = $computeTopLearners('month');
+            $topLearnersQuarter = $computeTopLearners('quarter');
+        }
+
+        // ---- Continue learning ------------------------------------------------
+        // Resume point: the incomplete module the learner touched most recently,
+        // and the first lesson still waiting for them.
+        $resume = null;
+
+        if ($learnerModuleIds->isNotEmpty()) {
+            $progressColumns = ['training_module_id', 'percentage', 'last_accessed_at'];
+            $hasFirstOpenedAt = Schema::hasColumn('module_progress', 'first_opened_at');
+            if ($hasFirstOpenedAt) {
+                $progressColumns[] = 'first_opened_at';
+            }
+            $incomplete = ModuleProgress::where('user_id', $user->id)
+                ->whereIn('training_module_id', $learnerModuleIdArray)
+                ->where('percentage', '<', 100)
+                ->get($progressColumns);
+
+            if ($incomplete->isNotEmpty()) {
+                $incompleteIds = $incomplete->pluck('training_module_id')->all();
+
+                $lastHeartbeat = LearningTimeLog::where('user_id', $user->id)
+                    ->whereIn('training_module_id', $incompleteIds)
+                    ->orderByDesc('updated_at')
+                    ->first();
+
+                $opened = $hasFirstOpenedAt
+                    ? $incomplete->filter(fn ($row) => $row->first_opened_at !== null)
+                    : collect();
+                $hasOpened = $opened->isNotEmpty();
+                $candidates = $hasOpened ? $opened : $incomplete;
+
+                $chosen = $candidates->sortByDesc(function ($row) use ($lastHeartbeat) {
+                    $heartbeat = ($lastHeartbeat && (int) $lastHeartbeat->training_module_id === (int) $row->training_module_id)
+                        ? $lastHeartbeat->updated_at?->timestamp
+                        : null;
+
+                    $access = $row->last_accessed_at?->timestamp;
+
+                    return max($heartbeat ?? 0, $access ?? 0);
+                })->first();
+
+                $resumeModule = TrainingModule::find($chosen->training_module_id);
+
+                if ($resumeModule) {
+                    $moduleLessons = $resumeModule->lessons()->get(['id', 'title', 'estimated_minutes']);
+
+                    $approvedLessonIds = $moduleLessons->isEmpty()
+                        ? []
+                        : LessonCompletion::where('user_id', $user->id)
+                            ->whereIn('lesson_id', $moduleLessons->pluck('id'))
+                            ->where('status', 'approved')
+                            ->pluck('lesson_id')
+                            ->all();
+
+                    $remaining = $moduleLessons->reject(fn ($lesson) => in_array($lesson->id, $approvedLessonIds, true));
+
+                    $resume = [
+                        'module' => $resumeModule,
+                        'lesson' => $remaining->first(),
+                        'percentage' => round((float) $chosen->percentage, 1),
+                        'minutes_left' => (int) $remaining->sum('estimated_minutes'),
+                        'lessons_left' => $remaining->count(),
+                        'has_opened' => $hasOpened,
+                    ];
+                }
+            }
+        }
+
+        // Instructor teaching dashboard: their courses, the top performer, what
+        // needs attention and what to do next. Admins keep the institute view.
+        if ($isInstructor && !$isRealAdmin) {
+            $instructorInsights = app(InstructorInsightsService::class)->overview($user);
+            $instructorInsights['courses_paginated'] = $this->paginateCollection($instructorInsights['courses'], 4, 'courses_page');
+            $instructorInsights['attention_paginated'] = $this->paginateCollection($instructorInsights['attention'], 3, 'attention_page');
+            $instructorInsights['recommendations_paginated'] = $this->paginateCollection(collect($instructorInsights['recommendations']), 3, 'recommendations_page');
+        }
+
+        $analytics = $isRealAdmin
+            ? null
+            : ($isInstructor
+                ? app(DashboardAnalyticsService::class)->forInstructor($user)
+                : app(DashboardAnalyticsService::class)->forLearner($user));
+
+        return view('dashboard', [
+            'analytics' => $analytics,
+            'stats' => $stats,
+            'userStats' => $userStats,
+            'adminStats' => $adminStats,
+            'chartData' => $chartData,
+            'enrollmentData' => $enrollmentData,
+            'departmentData' => $departmentData,
+            'recentModules' => $recentModules,
+            'recentKnowledge' => $recentKnowledge,
+            'assignments' => $assignments,
+            'certificates' => $certificates,
+            'userProgress' => $userProgress,
+            'showReports' => $showReports,
+            'topLearnersMonth' => $topLearnersMonth,
+            'topLearnersQuarter' => $topLearnersQuarter,
+            'resume' => $resume,
+            // Null for admins and learners; drives the instructor-only panels.
+            'instructorInsights' => $instructorInsights,
+        ]);
+    }
+
+    private function paginateCollection($items, int $perPage, string $pageName): LengthAwarePaginator
+    {
+        $page = LengthAwarePaginator::resolveCurrentPage($pageName);
+
+        return new LengthAwarePaginator(
+            $items->forPage($page, $perPage)->values(),
+            $items->count(),
+            $perPage,
+            $page,
+            [
+                'path' => request()->url(),
+                'pageName' => $pageName,
+                'query' => request()->query(),
+            ]
+        );
+    }
+
+    /**
+     * Institute-wide landing page for administrators.
+     *
+     * Everything here is aggregated from the real tables — no demo numbers.
+     * The page needs four things: headline counts with month-over-month
+     * movement, a 12-month activity series for the trend chart, completion
+     * aggregates for the gauge, and the work waiting on a decision.
+     */
+    private function adminDashboard()
+    {
+        $learner = fn ($query) => $query->role('learner');
+
+        $thisMonth = now()->startOfMonth();
+        $lastMonthStart = now()->copy()->subMonthNoOverflow()->startOfMonth();
+        $lastMonthEnd = now()->copy()->subMonthNoOverflow()->endOfMonth();
+
+        // ---- Headline counts ----------------------------------------------
+        $counts = [
+            'users' => User::count(),
+            'learners' => User::role('learner')->count(),
+            'departments' => Department::count(),
+            'courses' => TrainingModule::count(),
+            'active_courses' => TrainingModule::where('status', 'published')->count(),
+            'enrollments' => AssignedModule::whereHas('user', $learner)->count(),
+            'pending_requests' => EnrollmentRequest::where('status', 'pending')
+                ->whereHas('user', $learner)
+                ->count(),
+            'certificates' => Certificate::whereHas('user', $learner)->count(),
+            'certified_learners' => Certificate::whereHas('user', $learner)
+                ->distinct('user_id')
+                ->count('user_id'),
+        ];
+
+        // ---- This month vs last month -------------------------------------
+        $thisMonthCounts = [
+            'learners' => User::role('learner')->where('created_at', '>=', $thisMonth)->count(),
+            'enrollments' => AssignedModule::whereHas('user', $learner)
+                ->where('created_at', '>=', $thisMonth)
+                ->count(),
+            'certificates' => Certificate::whereHas('user', $learner)
+                ->where('issued_at', '>=', $thisMonth->toDateString())
+                ->count(),
+            'courses' => TrainingModule::where('created_at', '>=', $thisMonth)->count(),
+        ];
+
+        $lastMonthCounts = [
+            'learners' => User::role('learner')
+                ->whereBetween('created_at', [$lastMonthStart, $lastMonthEnd])
+                ->count(),
+            'enrollments' => AssignedModule::whereHas('user', $learner)
+                ->whereBetween('created_at', [$lastMonthStart, $lastMonthEnd])
+                ->count(),
+            'certificates' => Certificate::whereHas('user', $learner)
+                ->whereBetween('issued_at', [$lastMonthStart->toDateString(), $lastMonthEnd->toDateString()])
+                ->count(),
+            'courses' => TrainingModule::whereBetween('created_at', [$lastMonthStart, $lastMonthEnd])->count(),
+        ];
+
+        $movement = [];
+        foreach ($thisMonthCounts as $key => $current) {
+            $previous = $lastMonthCounts[$key];
+
+            $movement[$key] = [
+                'current' => $current,
+                'previous' => $previous,
+                // A percentage against zero says nothing, so the view falls
+                // back to "n new" when there is no baseline.
+                'percent' => $previous > 0
+                    ? round((($current - $previous) / $previous) * 100, 1)
+                    : null,
+                'direction' => $current >= $previous ? 'up' : 'down',
+            ];
+        }
+
+        // ---- Completion aggregates (gauge + tables) -----------------------
+        $progressBase = ModuleProgress::query()->enrolledOnly();
+        $totalRows = (clone $progressBase)->count();
+        $completedRows = (clone $progressBase)->where('percentage', '>=', 100)->count();
+        $inProgressRows = (clone $progressBase)
+            ->where('percentage', '>', 0)
+            ->where('percentage', '<', 100)
+            ->count();
+        $notStartedRows = (clone $progressBase)->where('percentage', '<=', 0)->count();
+        $averageProgress = (float) ((clone $progressBase)->avg('percentage') ?? 0);
+
+        $completion = [
+            'target' => 80,
+            'total' => $totalRows,
+            'completed' => $completedRows,
+            'in_progress' => $inProgressRows,
+            'not_started' => $notStartedRows,
+            'avg_progress' => round($averageProgress, 1),
+            'rate' => $totalRows > 0 ? round(($completedRows / $totalRows) * 100, 1) : 0.0,
+        ];
+
+        // ---- 12-month activity series -------------------------------------
+        $months = collect(range(11, 0))
+            ->map(fn ($offset) => now()->startOfMonth()->subMonthsNoOverflow($offset));
+        $rangeStart = $months->first();
+
+        $bucketByMonth = function ($rows, string $column = 'created_at') {
+            return collect($rows)
+                ->groupBy(fn ($row) => optional($row->{$column})->format('Y-m'))
+                ->map(fn ($group) => $group->count());
+        };
+
+        $enrolmentsByMonth = $bucketByMonth(
+            AssignedModule::where('created_at', '>=', $rangeStart)->get(['created_at'])
+        );
+
+        $lessonsByMonth = $bucketByMonth(
+            LessonCompletion::where('status', 'approved')
+                ->where('created_at', '>=', $rangeStart)
+                ->get(['created_at'])
+        );
+
+        $certificatesByMonth = $bucketByMonth(
+            Certificate::where('issued_at', '>=', $rangeStart->toDateString())->get(['issued_at']),
+            'issued_at'
+        );
+
+        $activity = [
+            'labels' => $months->map(fn ($month) => $month->format('M'))->all(),
+            'periods' => $months->map(fn ($month) => $month->format('M Y'))->all(),
+            'enrollments' => $months->map(fn ($month) => (int) $enrolmentsByMonth->get($month->format('Y-m'), 0))->all(),
+            'completions' => $months->map(fn ($month) => (int) $lessonsByMonth->get($month->format('Y-m'), 0))->all(),
+            'certificates' => $months->map(fn ($month) => (int) $certificatesByMonth->get($month->format('Y-m'), 0))->all(),
+        ];
+
+        // ---- Learners per department --------------------------------------
+        $departmentLearners = Department::withCount(['users as learners_count' => $learner])
+            ->get(['id', 'name']);
+
+        $enrolmentsByDepartment = DB::table('assigned_modules')
+            ->join('users', 'assigned_modules.user_id', '=', 'users.id')
+            ->whereNotNull('users.department_id')
+            ->select('users.department_id', DB::raw('COUNT(*) as total'))
+            ->groupBy('users.department_id')
+            ->pluck('total', 'department_id');
+
+        $progressByDepartment = DB::table('module_progress')
+            ->join('users', 'module_progress.user_id', '=', 'users.id')
+            ->whereNotNull('users.department_id')
+            ->select('users.department_id', DB::raw('AVG(module_progress.percentage) as average'))
+            ->groupBy('users.department_id')
+            ->pluck('average', 'department_id');
+
+        $departmentTotal = max((int) $departmentLearners->sum('learners_count'), 1);
+
+        $departments = $departmentLearners
+            ->sortByDesc('learners_count')
+            ->take(5)
+            ->map(fn ($department) => [
+                'id' => $department->id,
+                'name' => $department->name,
+                'learners' => (int) $department->learners_count,
+                'enrollments' => (int) ($enrolmentsByDepartment[$department->id] ?? 0),
+                'avg_progress' => round((float) ($progressByDepartment[$department->id] ?? 0), 1),
+                'share' => round(($department->learners_count / $departmentTotal) * 100, 1),
+            ])
+            ->values();
+
+        // ---- Work waiting on a decision -----------------------------------
+        $pending = [
+            'enrollment_requests' => $counts['pending_requests'],
+            'module_approvals' => ModuleCompletionApproval::where('status', 'pending')->count(),
+            'lesson_approvals' => LessonCompletion::where('status', 'pending')->count(),
+            'retake_requests' => RetakeRequest::where('status', 'pending')->count(),
+        ];
+
+        $requests = EnrollmentRequest::with(['user.department', 'module'])
+            ->where('status', 'pending')
+            ->whereHas('user', $learner)
+            ->latest()
+            ->take(4)
+            ->get();
+
+        // ---- Course performance -------------------------------------------
+        $progressRollup = DB::table('module_progress')
+            ->select(
+                'training_module_id',
+                DB::raw('AVG(percentage) as average'),
+                DB::raw('SUM(CASE WHEN percentage >= 100 THEN 1 ELSE 0 END) as completed')
+            )
+            ->groupBy('training_module_id')
+            ->get()
+            ->keyBy('training_module_id');
+
+        $courses = TrainingModule::query()
+            ->with('category')
+            ->withCount([
+                'lessons',
+                'assignments as learners_count' => fn ($query) => $query->whereHas('user', $learner),
+            ])
+            ->orderByDesc('learners_count')
+            ->orderBy('title')
+            ->take(6)
+            ->get()
+            ->map(function ($course) use ($progressRollup) {
+                $rollup = $progressRollup[$course->id] ?? null;
+                $learners = (int) $course->learners_count;
+                $completed = $rollup ? (int) $rollup->completed : 0;
+
+                return [
+                    'id' => $course->id,
+                    'title' => $course->title,
+                    'category' => $course->category->name ?? 'Uncategorised',
+                    'status' => $course->status,
+                    'lessons' => (int) $course->lessons_count,
+                    'learners' => $learners,
+                    'completed' => $completed,
+                    'avg_progress' => round((float) ($rollup->average ?? 0), 1),
+                    'completion_rate' => $learners > 0
+                        ? round(min(100, ($completed / $learners) * 100), 1)
+                        : 0.0,
+                ];
+            });
+
+        // ---- Recent enrolments (with the progress row for that pair) ------
+        $recentEnrollments = AssignedModule::with(['user.department', 'module'])
+            ->whereHas('user', $learner)
+            ->latest()
+            ->take(6)
+            ->get();
+
+        $enrollmentProgress = ModuleProgress::whereIn('user_id', $recentEnrollments->pluck('user_id'))
+            ->whereIn('training_module_id', $recentEnrollments->pluck('training_module_id'))
+            ->get(['user_id', 'training_module_id', 'percentage'])
+            ->keyBy(fn ($row) => $row->user_id . '-' . $row->training_module_id);
+
+        // ---- Audit trail preview ------------------------------------------
+        $activityFeed = ActivityLog::with('user')->latest('created_at')->take(6)->get();
+
+        $dashboard = [
+            'counts' => $counts,
+            'movement' => $movement,
+            'completion' => $completion,
+            'activity' => $activity,
+            'departments' => $departments,
+            'pending' => $pending,
+            'pending_total' => array_sum($pending),
+            'requests' => $requests,
+            'courses' => $courses,
+            'recent_enrollments' => $recentEnrollments,
+            'enrollment_progress' => $enrollmentProgress,
+            'activity_feed' => $activityFeed,
+        ];
+
+        return view('dashboard', [
+            'isAdminDashboard' => true,
+            'adminDashboard' => $dashboard,
+            'instructorInsights' => null,
+        ]);
+    }
+}
+

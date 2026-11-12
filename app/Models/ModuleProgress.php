@@ -22,10 +22,12 @@ class ModuleProgress extends Model
         'quiz_percentage',
         'percentage',
         'last_accessed_at',
+        'first_opened_at',
     ];
 
     protected $casts = [
         'last_accessed_at' => 'datetime',
+        'first_opened_at' => 'datetime',
         'computed_at' => 'datetime',
         'percentage' => 'float',
         'lesson_percentage' => 'float',

@@ -50,7 +50,7 @@ A modern Learning Management System built with Laravel 12, featuring role-based 
 
 ## Development Status
 
-This project is currently under active development. Refer to `LMS-RECOMMENDATIONS.md` and `CODE-REVIEW.md` for the current roadmap and known issues.
+This project is currently under active development. Refer to `PROJECT-TRACKER.md` for current progress, and `docs/` for detailed reviews and recommendations.
 
 ## License
 

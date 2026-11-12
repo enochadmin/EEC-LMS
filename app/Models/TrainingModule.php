@@ -123,4 +123,34 @@ class TrainingModule extends Model
     {
         return $this->department ?? $this->creator?->department;
     }
+
+    /**
+     * Return titles of required coursework assignments not yet passed by the learner,
+     * or null when required assignments are enabled but none have been published.
+     *
+     * @return array<int, string>|null
+     */
+    public function unfinishedRequiredAssignmentTitles(int $userId): ?array
+    {
+        if (! $this->assignment_submission_required) {
+            return [];
+        }
+
+        $assignments = $this->courseAssignments()
+            ->with(['submissions' => fn ($query) => $query->where('learner_id', $userId)])
+            ->get();
+
+        if ($assignments->isEmpty()) {
+            return null;
+        }
+
+        return $assignments
+            ->filter(function (CourseAssignment $courseAssignment) {
+                $submission = $courseAssignment->submissions->first();
+
+                return ! $submission || $submission->result !== 'pass';
+            })
+            ->pluck('title')
+            ->all();
+    }
 }

@@ -1,4 +1,4 @@
-<nav class="bg-white border-b border-gray-200 shadow-sm sticky top-0 z-40">
+<nav class="bg-brand-50/90 dark:bg-gray-800 border-b border-brand-200 dark:border-gray-700 shadow-sm sticky top-0 z-40">
     <div class="px-4 sm:px-6 lg:px-8">
         <div class="flex justify-between h-16">
             <div class="flex items-center">
@@ -8,7 +8,7 @@
                         type="button"
                         aria-label="Open sidebar"
                         aria-controls="app-sidebar"
-                        class="mr-3 p-2 rounded-md text-gray-500 hover:text-gray-700 hover:bg-gray-100 focus:outline-none focus:ring-2 focus:ring-indigo-500">
+                        class="mr-3 p-2 rounded-md text-brand-700 hover:text-brand-900 hover:bg-brand-100/70 focus:outline-none focus:ring-2 focus:ring-brand-500">
                     <svg class="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16" />
                     </svg>
@@ -28,12 +28,12 @@
                 <!-- Mobile quick links (Admin / managers only, never learners) -->
                 @unlessrole('learner')
                     @can('manage users')
-                        <a href="{{ route('users.index') }}" class="md:hidden ml-4 px-3 py-2 text-sm font-medium text-gray-700 hover:text-gray-900 hover:bg-gray-100 rounded-md transition">
+                        <a href="{{ route('users.index') }}" class="hidden sm:inline-flex md:hidden ml-4 px-3 py-2 text-sm font-medium text-brand-700 hover:text-brand-900 hover:bg-brand-100/70 rounded-md transition">
                             <svg class="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4.354a4 4 0 110 5.292M15 21H3v-1a6 6 0 0112 0v1zm0 0h6v-1a6 6 0 00-9-5.197M13 7a4 4 0 11-8 0 4 4 0 018 0z"></path>
                             </svg>
                         </a>
-                        <a href="{{ route('departments.index') }}" class="md:hidden ml-2 px-3 py-2 text-sm font-medium text-gray-700 hover:text-gray-900 hover:bg-gray-100 rounded-md transition">
+                        <a href="{{ route('departments.index') }}" class="hidden sm:inline-flex md:hidden ml-2 px-3 py-2 text-sm font-medium text-brand-700 hover:text-brand-900 hover:bg-brand-100/70 rounded-md transition">
                             <svg class="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 7h18M3 12h18M3 17h18"></path>
                             </svg>
@@ -50,7 +50,7 @@
                 <button 
                     x-data 
                     @click="$store.theme.toggle()" 
-                    class="p-2 rounded-full border border-gray-200 text-gray-500 hover:text-gray-800 hover:bg-gray-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                    class="p-2 rounded-full border border-brand-200 text-brand-700 hover:text-brand-900 hover:bg-brand-100/70 focus:outline-none focus:ring-2 focus:ring-brand-500"
                     :class="{ 'bg-gray-900 text-yellow-300 border-gray-700': $store.theme.dark }"
                     aria-label="Toggle dark mode">
                     <!-- Sun (light mode) -->
@@ -66,8 +66,26 @@
                 </button>
 
                 <!-- Notifications -->
-                <div x-data="{ open: false, count: {{ auth()->user()->unreadNotifications()->count() }} }" class="relative">
-                    <button @click="open = !open" class="p-2 text-gray-400 hover:text-gray-500 focus:outline-none relative">
+                <div x-data="{
+                    open: false,
+                    count: @js(auth()->user()->unreadNotifications()->count()),
+                    notifications: @js(auth()->user()->unreadNotifications()->latest()->take(10)->get()->map(fn ($notification) => [
+                        'id' => $notification->id,
+                        'message' => $notification->data['message'] ?? 'New notification',
+                        'time' => $notification->created_at?->diffForHumans(),
+                        'open_url' => route('notifications.open', $notification->id),
+                    ])->values()),
+                    async refreshNotifications() {
+                        try {
+                            const response = await fetch(@js(route('notifications.unread')), { headers: { 'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest' } });
+                            if (!response.ok) return;
+                            const payload = await response.json();
+                            this.notifications = payload.notifications;
+                            this.count = payload.count;
+                        } catch (error) { /* Keep the current bell state when polling is temporarily unavailable. */ }
+                    }
+                }" x-init="refreshNotifications(); setInterval(() => refreshNotifications(), 30000)" class="relative">
+                    <button @click="open = !open" class="p-2 text-brand-700 hover:text-brand-900 focus:outline-none relative">
                         <svg class="h-6 w-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9"></path>
                         </svg>
@@ -81,55 +99,22 @@
                                 <h3 class="text-sm font-semibold text-gray-900">Notifications</h3>
                                 <form action="{{ route('notifications.read-all') }}" method="POST" class="inline">
                                     @csrf
-                                    <button type="submit" class="text-xs text-indigo-600 hover:text-indigo-800">Mark all read</button>
+                                    <button type="submit" class="text-xs text-brand-600 hover:text-brand-800">Mark all read</button>
                                 </form>
                             </div>
-                            @php
-                                $currentUser = auth()->user();
-                            @endphp
-                            @forelse($currentUser->unreadNotifications()->take(10)->get() as $notification)
-                                @php
-                                    $data = $notification->data;
-                                    $type = $data['type'] ?? null;
-                                    $message = $data['message'] ?? 'New notification';
-                                    // Personalize some messages for the current user
-                                    if ($type === 'enrollment' && isset($data['user_id']) && $data['user_id'] === $currentUser->id) {
-                                        $message = "You have been enrolled in {$data['module_title']}";
-                                    }
-                                    if ($type === 'module_completed' && isset($data['learner_id']) && $data['learner_id'] === $currentUser->id) {
-                                        $message = "You completed the module '{$data['module_title']}'";
-                                    }
-                                    if ($type === 'module_completion_approval_request' && isset($data['learner_id']) && $data['learner_id'] === $currentUser->id) {
-                                        // In the unlikely case the learner themselves is notified, keep it user-centric
-                                        $message = "Your completion request for '{$data['module_title']}' has been submitted";
-                                    }
-                                @endphp
-                                @php $notificationUrl = \App\Support\NotificationUrl::for($data, $currentUser); @endphp
-                                @if($notificationUrl)
-                                    <a href="{{ route('notifications.open', $notification->id) }}" class="block px-4 py-3 hover:bg-gray-50 border-b">
-                                        <p class="text-sm text-gray-900">{{ $message }}</p>
-                                        <p class="text-xs text-gray-500 mt-1">
-                                            {{ $notification->created_at->diffForHumans() }}
-                                            <span class="text-indigo-600 ml-1">{{ __('View') }} &rarr;</span>
-                                        </p>
-                                    </a>
-                                @else
-                                    <div class="px-4 py-3 hover:bg-gray-50 border-b">
-                                        <p class="text-sm text-gray-900">{{ $message }}</p>
-                                        <p class="text-xs text-gray-500 mt-1">{{ $notification->created_at->diffForHumans() }}</p>
-                                        <form action="{{ route('notifications.read', $notification->id) }}" method="POST" class="mt-1">
-                                            @csrf
-                                            <button type="submit" class="text-xs text-indigo-600 hover:text-indigo-800">Mark as read</button>
-                                        </form>
-                                    </div>
-                                @endif
-                            @empty
+                            <template x-for="notification in notifications" :key="notification.id">
+                                <a :href="notification.open_url" class="block border-b px-4 py-3 hover:bg-gray-50">
+                                    <p class="text-sm text-gray-900" x-text="notification.message"></p>
+                                    <p class="mt-1 text-xs text-gray-500"><span x-text="notification.time"></span><span class="ml-1 text-brand-600">{{ __('View') }} &rarr;</span></p>
+                                </a>
+                            </template>
+                            <template x-if="notifications.length === 0">
                                 <div class="px-4 py-3 text-sm text-gray-500 text-center">
                                     No new notifications
                                 </div>
-                            @endforelse
+                            </template>
                             <div class="px-4 py-2 border-t">
-                                <a href="{{ route('notifications.index') }}" class="text-sm text-indigo-600 hover:text-indigo-800">View all notifications</a>
+                                <a href="{{ route('notifications.index') }}" class="text-sm text-brand-600 hover:text-brand-800">View all notifications</a>
                             </div>
                         </div>
                     </div>
@@ -140,7 +125,7 @@
                     <x-slot name="trigger">
                         <button class="flex items-center text-sm focus:outline-none transition">
                             <div class="flex items-center space-x-3">
-                                <div class="w-8 h-8 rounded-full bg-indigo-600 flex items-center justify-center">
+                                <div class="w-8 h-8 rounded-full bg-brand-500 flex items-center justify-center">
                                     <span class="text-xs font-medium text-white">{{ strtoupper(substr(Auth::user()->name, 0, 1)) }}</span>
                                 </div>
                                 <div class="hidden md:block text-left">

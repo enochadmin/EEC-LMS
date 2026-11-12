@@ -14,6 +14,7 @@
                 const FLUSH_EVERY = 30; // seconds
 
                 let pending = 0;
+                let sessionActive = 0;
                 let visible = document.visibilityState === 'visible';
 
                 function flush(useBeacon) {
@@ -54,6 +55,10 @@
                 setInterval(function () {
                     if (!visible) return;
                     pending++;
+                    sessionActive++;
+                    window.__eecActiveSeconds = sessionActive;
+                    const input = document.getElementById('client-active-seconds');
+                    if (input) input.value = String(sessionActive);
                     if (pending >= FLUSH_EVERY) flush(false);
                 }, 1000);
 

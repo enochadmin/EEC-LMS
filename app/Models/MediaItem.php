@@ -18,7 +18,7 @@ class MediaItem extends Model
 
     public const KIND_DOCUMENT = 'document';
 
-    public const VIDEO_EXTENSIONS = ['mp4', 'mov', 'avi', 'wmv', 'webm', 'mkv'];
+    public const VIDEO_EXTENSIONS = ['mp4', 'webm'];
 
     public const DOCUMENT_EXTENSIONS = ['pdf', 'doc', 'docx', 'ppt', 'pptx', 'xls', 'xlsx', 'txt', 'zip'];
 
@@ -78,7 +78,11 @@ class MediaItem extends Model
             return null;
         }
 
-        return Storage::disk('public')->url($this->file_path);
+        // Keep the URL same-origin so local ports and reverse-proxy hosts are preserved.
+        $diskUrl = Storage::disk('public')->url($this->file_path);
+        $path = parse_url($diskUrl, PHP_URL_PATH) ?: $diskUrl;
+
+        return '/' . ltrim($path, '/');
     }
 
     /**

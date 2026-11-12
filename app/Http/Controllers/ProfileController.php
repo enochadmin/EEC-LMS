@@ -17,11 +17,17 @@ class ProfileController extends Controller
      */
     public function edit(Request $request): View
     {
+        $user = $request->user();
+        $learning = app(LearningHistoryService::class);
+
         return view('profile.edit', [
-            'user' => $request->user(),
+            'user' => $user,
             // A short history sits on the profile itself; the full record has
             // its own page.
-            'history' => app(LearningHistoryService::class)->summary($request->user(), 5),
+            'history' => $learning->summary($user, 5),
+            'timePerCourse' => $learning->timePerCourse($user),
+            'weeklyActivity' => $learning->weeklyActivity($user),
+            'certificates' => $learning->certificates($user),
         ]);
     }
 

@@ -79,6 +79,97 @@ class LearningHistoryService
     }
 
     /**
+     * Minutes spent per course, biggest first. The learner's own question —
+     * "where did my time actually go?" — answered from the heartbeat log.
+     *
+     * @return Collection<int, array{module: TrainingModule, minutes: int, share: float, last_seen: ?\Illuminate\Support\Carbon}>
+     */
+    public function timePerCourse(User $user, int $limit = 6): Collection
+    {
+        $rows = LearningTimeLog::query()
+            ->where('user_id', $user->id)
+            ->select('training_module_id')
+            ->selectRaw('SUM(seconds) as total_seconds')
+            ->selectRaw('MAX(tracked_on) as last_seen')
+            ->groupBy('training_module_id')
+            ->orderByDesc('total_seconds')
+            ->take($limit)
+            ->get();
+
+        $modules = TrainingModule::whereIn('id', $rows->pluck('training_module_id'))
+            ->get()
+            ->keyBy('id');
+
+        $total = max((int) $rows->sum('total_seconds'), 1);
+
+        return $rows
+            ->map(function ($row) use ($modules, $total) {
+                $module = $modules->get($row->training_module_id);
+
+                if (! $module) {
+                    return null;
+                }
+
+                return [
+                    'module' => $module,
+                    'minutes' => (int) round($row->total_seconds / 60),
+                    'share' => round(((int) $row->total_seconds / $total) * 100, 1),
+                    'last_seen' => $row->last_seen,
+                ];
+            })
+            ->filter()
+            ->values();
+    }
+
+    /**
+     * Minutes per week for the last $weeks weeks, oldest first, for the
+     * activity strip on the profile.
+     *
+     * @return array<int, array{label: string, minutes: int}>
+     */
+    public function weeklyActivity(User $user, int $weeks = 8): array
+    {
+        $start = now()->startOfWeek()->subWeeks($weeks - 1);
+
+        $logs = LearningTimeLog::query()
+            ->where('user_id', $user->id)
+            ->where('tracked_on', '>=', $start->toDateString())
+            ->get(['tracked_on', 'seconds']);
+
+        $buckets = [];
+
+        for ($i = 0; $i < $weeks; $i++) {
+            $weekStart = $start->copy()->addWeeks($i);
+            $key = $weekStart->format('Y-m-d');
+            $buckets[$key] = [
+                'label' => $weekStart->format('j M'),
+                'minutes' => 0,
+            ];
+        }
+
+        foreach ($logs as $log) {
+            $weekStart = \Illuminate\Support\Carbon::parse($log->tracked_on)->startOfWeek()->format('Y-m-d');
+
+            if (isset($buckets[$weekStart])) {
+                $buckets[$weekStart]['minutes'] += (int) round($log->seconds / 60);
+            }
+        }
+
+        return array_values($buckets);
+    }
+
+    /**
+     * Certificates the learner holds, newest first.
+     */
+    public function certificates(User $user): Collection
+    {
+        return Certificate::with(['module.category'])
+            ->where('user_id', $user->id)
+            ->latest('issued_at')
+            ->get();
+    }
+
+    /**
      * Completed courses, newest first, with the sign-off date and certificate.
      */
     public function completedCourses(User $user, int $limit = 0): Collection

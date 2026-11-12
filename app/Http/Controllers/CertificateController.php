@@ -175,6 +175,7 @@ class CertificateController extends Controller
             Storage::disk('public')->delete($certificate->file_path);
         }
 
+        app(\App\Services\NotificationService::class)->certificateRevoked($certificate);
         $certificate->delete();
 
         return redirect()->back()->with('status', 'Certificate revoked successfully.');

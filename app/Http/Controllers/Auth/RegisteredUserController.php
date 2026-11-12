@@ -19,6 +19,12 @@ class RegisteredUserController extends Controller
      */
     public function create(): View
     {
+        abort_unless(
+            config('auth.allow_self_registration', false),
+            403,
+            'Public self-registration is disabled. Contact your administrator to provision an account.'
+        );
+
         return view('auth.register');
     }
 
@@ -29,6 +35,12 @@ class RegisteredUserController extends Controller
      */
     public function store(Request $request): RedirectResponse
     {
+        abort_unless(
+            config('auth.allow_self_registration', false),
+            403,
+            'Public self-registration is disabled. Contact your administrator to provision an account.'
+        );
+
         $request->validate([
             'name' => ['required', 'string', 'max:255'],
             'email' => ['required', 'string', 'lowercase', 'email', 'max:255', 'unique:'.User::class],

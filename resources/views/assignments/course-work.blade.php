@@ -3,7 +3,8 @@
     <div class="py-8"><div class="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 space-y-6">
         <a class="text-indigo-600 hover:underline" href="{{ route('modules.show', $module) }}">&larr; {{ __('Back to course') }}</a>
         @if (session('status'))<div class="rounded bg-green-50 p-3 text-green-800">{{ session('status') }}</div>@endif
-        @can('assign modules')
+        @if (session('error'))<div role="alert" class="rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">{{ session('error') }}</div>@endif
+        @if ($canManage && ($module->assignment_submission_required || $module->peer_feedback_required))
         <section class="bg-white rounded-lg shadow p-6">
             <h3 class="font-semibold text-lg mb-4">{{ __('Create assignment') }}</h3>
             <form method="POST" enctype="multipart/form-data" action="{{ route('coursework.store', $module) }}" class="space-y-4">@csrf
@@ -16,7 +17,13 @@
                 <button class="rounded-xl bg-indigo-600 px-5 py-2.5 font-semibold text-white hover:bg-indigo-700">{{ __('Publish assignment') }}</button>
             </form>
         </section>
-        @endcan
+        @elseif ($canManage)
+        <section class="rounded-lg border border-amber-200 bg-amber-50 p-5 text-sm text-amber-900">
+            <h3 class="font-semibold">{{ __('Assignment settings are off for this course') }}</h3>
+            <p class="mt-1">{{ __('Edit the course and enable assignment submissions or peer feedback before creating learner assignments.') }}</p>
+            <a class="mt-3 inline-flex font-medium text-indigo-700 hover:underline" href="{{ route('modules.edit', $module) }}">{{ __('Edit course settings') }} &rarr;</a>
+        </section>
+        @endif
         <section class="bg-white rounded-lg shadow divide-y">
             @forelse($module->courseAssignments as $assignment)
                 <article class="p-5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"><div><h3 class="font-semibold">{{ $assignment->title }}</h3><p class="text-sm text-gray-500">{{ __('Due') }}: {{ $assignment->due_at?->format('M d, Y H:i') ?? __('No due date') }} · {{ $assignment->submissions_count }} {{ __('submissions') }}</p></div><a class="text-indigo-600 hover:underline" href="{{ route(auth()->user()->can('assign modules') ? 'coursework.review' : 'coursework.show', $assignment) }}">{{ auth()->user()->can('assign modules') ? __('Review submissions') : __('Open assignment') }} &rarr;</a></article>

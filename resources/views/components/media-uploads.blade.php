@@ -52,6 +52,9 @@
             <span x-text="files.length"></span>&nbsp;{{ __('selected') }}
         </span>
     </div>
+    @if ($isVideo)
+        <p class="mt-1 text-xs text-gray-500">{{ __('For browser playback, use MP4 (H.264 video with AAC audio) or WebM.') }}</p>
+    @endif
 
     {{-- The real input: one flat array so PHP receives pdf_files[] / video_files[] --}}
     <input type="file" id="{{ $inputId }}" name="{{ $name }}[]" multiple accept="{{ $accept }}"

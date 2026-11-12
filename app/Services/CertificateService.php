@@ -6,7 +6,6 @@ use App\Models\Certificate;
 use App\Models\AssignedModule;
 use App\Models\TrainingModule;
 use App\Models\User;
-use App\Notifications\CertificateIssuedNotification;
 use Barryvdh\DomPDF\Facade\Pdf;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Storage;
@@ -58,7 +57,7 @@ class CertificateService
 
         $this->generatePdf($certificate);
 
-        app(WorkflowNotificationService::class)->send($user, new CertificateIssuedNotification($certificate));
+        app(NotificationService::class)->certificateIssued($certificate);
 
         return $certificate;
     }

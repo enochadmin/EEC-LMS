@@ -162,7 +162,7 @@
                         <x-media-uploads name="pdf_files" kind="document" accept=".pdf" :label="__('PDF documents')"
                             :max-file-size="10 * 1024 * 1024" max-label="10MB"
                             :compact="true" :show-hint="false" :help="__('Add one or more PDF handouts. Each file can be up to 10MB.')" />
-                        <x-media-uploads name="video_files" kind="video" accept=".mp4,.mov,.avi,.wmv,.webm" :label="__('Videos')"
+                        <x-media-uploads name="video_files" kind="video" accept=".mp4,.webm" :label="__('Videos')"
                             :max-file-size="30 * 1024 * 1024" max-label="30MB"
                             :compact="true" :show-hint="false" :help="__('Add course videos in the order learners should watch them. Each video can be up to 30MB.')" />
                         <div class="rounded-xl border border-gray-200 bg-white p-4 lg:col-span-2">

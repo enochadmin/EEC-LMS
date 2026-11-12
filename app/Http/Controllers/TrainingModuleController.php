@@ -9,8 +9,10 @@ use App\Models\TrainingModule;
 use App\Models\User;
 use App\Services\MediaService;
 use App\Services\PrerequisiteService;
+use App\Support\ModuleAccess;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\Rule;
 
 class TrainingModuleController extends Controller
@@ -38,7 +40,23 @@ class TrainingModuleController extends Controller
         if (auth()->check() && auth()->user()->hasRole('learner')) {
             $query->whereIn('id', auth()->user()->assignedModules()->pluck('training_module_id'));
         }
-        $modules = $query->paginate(10)->appends(['search' => $search]);
+        $user = $request->user();
+        $isInstructorView = $user && ! $user->hasRole('admin') && $user->hasAnyRole(['instructor', 'instructor_manager']);
+
+        if ($isInstructorView) {
+            $myModules = (clone $query)
+                ->where('created_by', $user->id)
+                ->paginate(10, ['*'], 'created_page')
+                ->appends($request->query());
+            $availableModules = (clone $query)
+                ->where('created_by', '!=', $user->id)
+                ->paginate(10, ['*'], 'available_page')
+                ->appends($request->query());
+            $modules = null;
+        } else {
+            $modules = $query->paginate(10)->appends(['search' => $search]);
+            $myModules = $availableModules = null;
+        }
 
         $myAssignments = auth()->check()
             ? auth()->user()->assignedModules()->with('module')->latest()->take(5)->get()
@@ -46,6 +64,10 @@ class TrainingModuleController extends Controller
 
         return view('modules.index', [
             'modules' => $modules,
+            'myModules' => $myModules,
+            'availableModules' => $availableModules,
+            'isInstructorView' => $isInstructorView,
+            'canManageAllModules' => $user && ($user->hasRole('admin') || $user->hasRole('instructor_manager')),
             'assignments' => $myAssignments,
         ]);
     }
@@ -105,7 +127,7 @@ class TrainingModuleController extends Controller
             'pdf_files' => ['nullable', 'array', 'max:20'],
             'pdf_files.*' => ['file', 'mimes:pdf', 'max:10240'], // 10MB each
             'video_files' => ['nullable', 'array', 'max:10'],
-            'video_files.*' => ['file', 'mimes:mp4,avi,mov,wmv,webm', 'max:30720'], // 30MB each
+            'video_files.*' => ['file', 'mimes:mp4,webm', 'max:30720'], // Browser-playable MP4/WebM, 30MB each
             'youtube_link' => ['nullable', 'url', 'max:255'],
         ]);
 
@@ -168,6 +190,19 @@ class TrainingModuleController extends Controller
             ? app(\App\Services\ProgressService::class)->summary($user->id, $module->id)
             : null;
 
+        // Record an actual learner visit separately from progress initialization
+        // so a newly assigned course is not presented as something to resume.
+        if ($isEnrolled && $user->hasRole('learner') && Schema::hasColumn('module_progress', 'first_opened_at')) {
+            $moduleProgress = \App\Models\ModuleProgress::firstOrCreate(
+                ['user_id' => $user->id, 'training_module_id' => $module->id],
+                ['first_opened_at' => now()]
+            );
+
+            if (! $moduleProgress->first_opened_at) {
+                $moduleProgress->update(['first_opened_at' => now()]);
+            }
+        }
+
         // Prerequisite state decides whether the learner can enrol at all.
         $prerequisiteState = null;
         $missingPrerequisites = collect();
@@ -177,18 +212,32 @@ class TrainingModuleController extends Controller
             $missingPrerequisites = $prerequisiteState['missing'] ?? collect();
         }
 
+        $hasStartedLearning = $isEnrolled && (
+            $lessonCompletions->isNotEmpty()
+            || session()->get("module_started_{$module->id}", false)
+            || \App\Models\LearningTimeLog::where('user_id', $user->id)
+                ->where('training_module_id', $module->id)
+                ->where('lesson_id', '>', 0)
+                ->exists()
+        );
+
         return view('modules.show', [
             'module' => $module,
             'isEnrolled' => $isEnrolled,
+            'hasStartedLearning' => $hasStartedLearning,
             'lessonCompletions' => $lessonCompletions,
             'progress' => $progress,
             'prerequisiteState' => $prerequisiteState,
             'missingPrerequisites' => $missingPrerequisites,
+            'canManageModule' => $user->can('manage modules') && ModuleAccess::canManage($user, $module),
+            'canAssignModule' => ModuleAccess::canAssignLearners($user, $module),
         ]);
     }
 
     public function edit(TrainingModule $module)
     {
+        $this->authorizeModuleManagement($module);
+
         $categories = Category::orderBy('name')->pluck('name', 'id');
         $departments = Department::orderBy('name')->get();
         $advisorOptions = User::whereHas('roles', fn ($q) => $q->whereIn('name', ['instructor', 'instructor_manager']))->orderBy('name')->get(['id', 'name']);
@@ -212,6 +261,8 @@ class TrainingModuleController extends Controller
 
     public function update(Request $request, TrainingModule $module)
     {
+        $this->authorizeModuleManagement($module);
+
         $data = $request->validate([
             'title' => ['required', 'string', 'max:255'],
             'category_id' => ['required', 'exists:categories,id'],
@@ -238,7 +289,7 @@ class TrainingModuleController extends Controller
             'pdf_files' => ['nullable', 'array', 'max:20'],
             'pdf_files.*' => ['file', 'mimes:pdf', 'max:10240'],
             'video_files' => ['nullable', 'array', 'max:10'],
-            'video_files.*' => ['file', 'mimes:mp4,avi,mov,wmv,webm', 'max:30720'],
+            'video_files.*' => ['file', 'mimes:mp4,webm', 'max:30720'],
             'youtube_link' => ['nullable', 'url', 'max:255'],
             'remove_media' => ['nullable', 'array'],
             'remove_media.*' => ['integer'],
@@ -310,6 +361,8 @@ class TrainingModuleController extends Controller
 
     public function destroy(TrainingModule $module)
     {
+        $this->authorizeModuleManagement($module);
+
         // Every stored video and document goes with the module.
         app(MediaService::class)->deleteAll($module);
 
@@ -322,6 +375,8 @@ class TrainingModuleController extends Controller
 
     public function publish(TrainingModule $module)
     {
+        $this->authorizeModuleManagement($module);
+
         $module->update(['status' => 'published']);
 
         return redirect()
@@ -346,5 +401,10 @@ class TrainingModuleController extends Controller
         }
 
         return false;
+    }
+
+    private function authorizeModuleManagement(TrainingModule $module): void
+    {
+        abort_unless(ModuleAccess::canManage(request()->user(), $module), 403);
     }
 }

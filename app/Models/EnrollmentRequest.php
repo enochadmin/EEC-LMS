@@ -13,11 +13,23 @@ class EnrollmentRequest extends Model
         'user_id',
         'training_module_id',
         'status',
+        'decided_by',
+        'decided_at',
+        'decision_reason',
+    ];
+
+    protected $casts = [
+        'decided_at' => 'datetime',
     ];
 
     public function user()
     {
         return $this->belongsTo(User::class);
+    }
+
+    public function decider()
+    {
+        return $this->belongsTo(User::class, 'decided_by');
     }
 
     public function module()

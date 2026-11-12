@@ -7,6 +7,7 @@ use App\Models\ModuleProgress;
 use App\Models\TrainingModule;
 use App\Models\User;
 use App\Services\PrerequisiteService;
+use App\Support\ModuleAccess;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
@@ -25,6 +26,8 @@ class AssignmentController extends Controller
 
     public function index(TrainingModule $module)
     {
+        $this->authorizeModuleAssignment($module);
+
         $assignedIds = AssignedModule::where('training_module_id', $module->id)->pluck('user_id');
         $learners = User::role('learner')
             ->when($assignedIds->isNotEmpty(), fn ($query) => $query->whereNotIn('id', $assignedIds))
@@ -78,8 +81,105 @@ class AssignmentController extends Controller
         ]);
     }
 
+    /**
+     * Every learner enrolled in the courses this instructor manages, grouped
+     * by course. This is the "who is in what" view; the per-course screen
+     * (index) stays the place where you add more learners.
+     */
+    public function overview(Request $request)
+    {
+        $user = $request->user();
+        $search = trim((string) $request->get('q'));
+
+        $moduleIds = app(\App\Services\InstructorInsightsService::class)->managedModuleIds($user);
+
+        $modules = TrainingModule::query()
+            ->whereIn('id', $moduleIds)
+            ->with('category')
+            ->withCount(['assignments', 'lessons'])
+            ->when($search !== '', function ($query) use ($search) {
+                $query->where(function ($matching) use ($search) {
+                    $matching->where('title', 'like', "%{$search}%")
+                        ->orWhereHas('assignments.user', function ($learner) use ($search) {
+                            $learner->where('name', 'like', "%{$search}%")
+                                ->orWhere('email', 'like', "%{$search}%");
+                        });
+                });
+            })
+            ->orderBy('title')
+            ->get();
+
+        $assignments = AssignedModule::with(['user.department', 'assigner'])
+            ->whereIn('training_module_id', $modules->pluck('id'))
+            ->latest()
+            ->get()
+            ->groupBy('training_module_id');
+
+        $progress = ModuleProgress::query()
+            ->whereIn('training_module_id', $modules->pluck('id'))
+            ->get()
+            ->keyBy(fn (ModuleProgress $row) => $row->training_module_id . '-' . $row->user_id);
+
+        $today = now()->startOfDay();
+
+        $courses = $modules->map(function (TrainingModule $module) use ($assignments, $progress, $today) {
+            $rows = $assignments->get($module->id, collect())->map(function (AssignedModule $assignment) use ($module, $progress, $today) {
+                $row = $progress->get($module->id . '-' . $assignment->user_id);
+                $percentage = (float) ($row->percentage ?? 0);
+
+                $state = match (true) {
+                    $percentage >= 100 || $assignment->status === 'completed' => 'completed',
+                    $percentage > 0 => 'in_progress',
+                    default => 'not_started',
+                };
+
+                $overdue = $state !== 'completed'
+                    && $assignment->due_date
+                    && $assignment->due_date->copy()->startOfDay()->lt($today);
+
+                return [
+                    'assignment' => $assignment,
+                    'user' => $assignment->user,
+                    'percentage' => $percentage,
+                    'state' => $overdue ? 'overdue' : $state,
+                    'last_accessed_at' => $row?->last_accessed_at,
+                ];
+            })->sortByDesc(fn (array $row) => $row['percentage'])->values();
+
+            return [
+                'module' => $module,
+                'learners' => $rows,
+                'stats' => [
+                    'total' => $rows->count(),
+                    'completed' => $rows->where('state', 'completed')->count(),
+                    'in_progress' => $rows->where('state', 'in_progress')->count(),
+                    'not_started' => $rows->where('state', 'not_started')->count(),
+                    'overdue' => $rows->where('state', 'overdue')->count(),
+                    'average' => $rows->isNotEmpty() ? round((float) $rows->avg('percentage'), 1) : 0.0,
+                ],
+            ];
+        })->filter(fn (array $course) => $course['learners']->isNotEmpty() || $search !== '')->values();
+
+        $allRows = $courses->flatMap(fn (array $course) => $course['learners']);
+
+        return view('assignments.overview', [
+            'courses' => $courses,
+            'search' => $search,
+            'summary' => [
+                'courses' => $courses->count(),
+                'learners' => $allRows->pluck('assignment.user_id')->unique()->count(),
+                'enrolments' => $allRows->count(),
+                'completed' => $allRows->where('state', 'completed')->count(),
+                'overdue' => $allRows->where('state', 'overdue')->count(),
+                'average' => $allRows->isNotEmpty() ? round((float) $allRows->avg('percentage'), 1) : 0.0,
+            ],
+        ]);
+    }
+
     public function assign(Request $request, TrainingModule $module)
     {
+        $this->authorizeModuleAssignment($module);
+
         $data = $request->validate([
             'user_ids' => ['required_without:user_id', 'array', 'min:1'],
             'user_ids.*' => ['integer', 'distinct', 'exists:users,id'],
@@ -132,11 +232,7 @@ class AssignmentController extends Controller
 
             $newCount++;
             app(\App\Services\ProgressService::class)->recalculate($assignment->user_id, $module->id);
-            app(\App\Services\WorkflowNotificationService::class)->send($assignment->user, new \App\Notifications\WorkflowNotification(
-                type: 'enrollment',
-                message: "You were enrolled in '{$module->title}'.",
-                url: route('modules.show', $module),
-            ));
+            app(\App\Services\NotificationService::class)->enrollmentDecided($module, $assignment->user, true, $assignment);
         }
 
         $message = $newCount === 1
@@ -249,11 +345,18 @@ class AssignmentController extends Controller
         ]);
     }
 
+    private function authorizeModuleAssignment(TrainingModule $module): void
+    {
+        abort_unless(ModuleAccess::canAssignLearners(request()->user(), $module), 403);
+    }
+
     /**
      * Manually mark an assignment as completed.
      */
     public function complete(Request $request, TrainingModule $module, User $user)
     {
+        $this->authorizeModuleAssignment($module);
+
         $assignment = \App\Models\AssignedModule::where('training_module_id', $module->id)
             ->where('user_id', $user->id)
             ->firstOrFail();

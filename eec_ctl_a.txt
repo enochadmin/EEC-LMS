@@ -1,0 +1,1738 @@
+﻿
+===== TrainingModuleController.php =====
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Category;
+use App\Models\Department;
+use App\Models\MediaItem;
+use App\Models\TrainingModule;
+use App\Models\User;
+use App\Services\MediaService;
+use App\Services\PrerequisiteService;
+use App\Support\ModuleAccess;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Validation\Rule;
+
+class TrainingModuleController extends Controller
+{
+    public function __construct()
+    {
+        $this->middleware('permission:manage modules')->except(['index', 'show']);
+    }
+
+    public function index(Request $request)
+    {
+        $query = TrainingModule::with(['category', 'creator'])
+            ->withCount(['lessons', 'quizzes'])
+            ->latest();
+        
+        if ($search = $request->get('search')) {
+            $query->where(function($q) use ($search) {
+                $q->where('title', 'like', "%{$search}%")
+                  ->orWhere('description', 'like', "%{$search}%");
+            });
+        }
+        
+        // Learners only see the courses assigned to them here; the rest of the
+        // catalogue lives on the Discover page.
+        if (auth()->check() && auth()->user()->hasRole('learner')) {
+            $query->whereIn('id', auth()->user()->assignedModules()->pluck('training_module_id'));
+        }
+        $user = $request->user();
+        $isInstructorView = $user && ! $user->hasRole('admin') && $user->hasAnyRole(['instructor', 'instructor_manager']);
+
+        if ($isInstructorView) {
+            $myModules = (clone $query)
+                ->where('created_by', $user->id)
+                ->paginate(10, ['*'], 'created_page')
+                ->appends($request->query());
+            $availableModules = (clone $query)
+                ->where('created_by', '!=', $user->id)
+                ->paginate(10, ['*'], 'available_page')
+                ->appends($request->query());
+            $modules = null;
+        } else {
+            $modules = $query->paginate(10)->appends(['search' => $search]);
+            $myModules = $availableModules = null;
+        }
+
+        $myAssignments = auth()->check()
+            ? auth()->user()->assignedModules()->with('module')->latest()->take(5)->get()
+            : collect();
+
+        return view('modules.index', [
+            'modules' => $modules,
+            'myModules' => $myModules,
+            'availableModules' => $availableModules,
+            'isInstructorView' => $isInstructorView,
+            'canManageAllModules' => $user && ($user->hasRole('admin') || $user->hasRole('instructor_manager')),
+            'assignments' => $myAssignments,
+        ]);
+    }
+
+    /**
+     * Entry point for creating a module: the instructor picks a path first
+     * (manual builder vs. template), instead of being dropped straight into
+     * the long form.
+     */
+    public function create()
+    {
+        return view('modules.create-choice');
+    }
+
+    /**
+     * The original, fully manual builder — behaviour unchanged.
+     */
+    public function createManual()
+    {
+        $categories = Category::orderBy('name')->pluck('name', 'id');
+        $departments = Department::orderBy('name')->get();
+        $advisorOptions = User::whereHas('roles', fn ($q) => $q->whereIn('name', ['instructor', 'instructor_manager']))->orderBy('name')->get(['id', 'name']);
+
+        // A new course has no dependents yet, so every existing course is a
+        // valid prerequisite candidate.
+        $prerequisiteOptions = TrainingModule::orderBy('title')->get(['id', 'title', 'status']);
+
+        return view('modules.create', compact('categories', 'departments', 'advisorOptions', 'prerequisiteOptions'));
+    }
+
+    public function store(Request $request)
+    {
+        $data = $request->validate([
+            'title' => ['required', 'string', 'max:255'],
+            'category_id' => ['required', 'exists:categories,id'],
+            'department_id' => ['nullable', 'exists:departments,id'],
+            'advisors' => ['nullable', 'array'],
+            'advisors.*' => ['integer', 'exists:users,id'],
+            'prerequisites' => ['nullable', 'array'],
+            'prerequisites.*' => ['integer', 'exists:training_modules,id'],
+            'description' => ['nullable', 'string'],
+            'training_topics' => ['nullable', 'string', 'max:10000'],
+            'learning_outcomes' => ['nullable', 'string', 'max:10000'],
+            'methodology' => ['nullable', 'string', 'max:10000'],
+            'target_audience' => ['nullable', 'string', 'max:10000'],
+            'modality' => ['nullable', 'string', 'max:100'],
+            'start_date_description' => ['nullable', 'string', 'max:255'],
+            'difficulty_level' => ['nullable', Rule::in(['Beginner', 'Intermediate', 'Advanced'])],
+            'certificate_description' => ['nullable', 'string', 'max:255'],
+            'provider_name' => ['nullable', 'string', 'max:255'],
+            'duration_minutes' => ['nullable', 'integer', 'min:1'],
+            'status' => ['nullable', Rule::in(['draft', 'published', 'archived'])],
+            'course_type' => ['required', Rule::in(['sequential', 'free'])],
+            'assignment_submission_required' => ['nullable', 'boolean'],
+            'peer_feedback_required' => ['nullable', 'boolean'],
+            // A module can carry as many handouts and intro videos as it needs.
+            'pdf_files' => ['nullable', 'array', 'max:20'],
+            'pdf_files.*' => ['file', 'mimes:pdf', 'max:10240'], // 10MB each
+            'video_files' => ['nullable', 'array', 'max:10'],
+            'video_files.*' => ['file', 'mimes:mp4,webm', 'max:30720'], // Browser-playable MP4/WebM, 30MB each
+            'youtube_link' => ['nullable', 'url', 'max:255'],
+        ]);
+
+        $data['created_by'] = $request->user()->id;
+        $data['status'] = $data['status'] ?? 'draft';
+        $data['assignment_submission_required'] = $request->boolean('assignment_submission_required');
+        $data['peer_feedback_required'] = $request->boolean('peer_feedback_required');
+
+        // Handle YouTube link
+        if ($request->filled('youtube_link')) {
+            $data['youtube_link'] = $this->extractYouTubeId($request->youtube_link)
+                ? $request->youtube_link
+                : null;
+        }
+
+        // Uploads live in media_items, never on the module row.
+        unset($data['pdf_files'], $data['video_files'], $data['prerequisites']);
+
+        $module = TrainingModule::create($data);
+
+        $this->storeUploads($module, $request);
+
+        // Advisors are the people a learner can ask for help on this course.
+        if ($request->has('advisors')) {
+            $module->advisors()->syncWithPivotValues(
+                $request->input('advisors', []),
+                ['assigned_by' => $request->user()->id]
+            );
+        }
+
+        // Prerequisites decide who is allowed to enrol in this course.
+        $module->prerequisites()->sync(
+            collect($request->input('prerequisites', []))->map(fn ($id) => (int) $id)->unique()->all()
+        );
+
+        return redirect()
+            ->route('modules.show', $module)
+            ->with('status', 'Training module created successfully.');
+    }
+
+    public function show(TrainingModule $module)
+    {
+        $module->load(['lessons', 'quizzes.questions', 'category', 'department', 'advisors', 'assignments.user', 'media', 'prerequisites']);
+
+        $user = auth()->user();
+
+        // Learners need the module's own material (intro video, PDF, description)
+        // plus the review state of every lesson, so the page is the single place
+        // to consume the module instead of a table of contents.
+        $isEnrolled = $user->assignedModules()
+            ->where('training_module_id', $module->id)
+            ->exists();
+
+        $lessonCompletions = \App\Models\LessonCompletion::where('user_id', $user->id)
+            ->where('training_module_id', $module->id)
+            ->get()
+            ->keyBy('lesson_id');
+
+        $progress = $isEnrolled
+            ? app(\App\Services\ProgressService::class)->summary($user->id, $module->id)
+            : null;
+
+        // Record an actual learner visit separately from progress initialization
+        // so a newly assigned course is not presented as something to resume.
+        if ($isEnrolled && $user->hasRole('learner') && Schema::hasColumn('module_progress', 'first_opened_at')) {
+            $moduleProgress = \App\Models\ModuleProgress::firstOrCreate(
+                ['user_id' => $user->id, 'training_module_id' => $module->id],
+                ['first_opened_at' => now()]
+            );
+
+            if (! $moduleProgress->first_opened_at) {
+                $moduleProgress->update(['first_opened_at' => now()]);
+            }
+        }
+
+        // Prerequisite state decides whether the learner can enrol at all.
+        $prerequisiteState = null;
+        $missingPrerequisites = collect();
+
+        if ($user->hasRole('learner')) {
+            $prerequisiteState = app(PrerequisiteService::class)->stateFor($user, [$module])[$module->id] ?? null;
+            $missingPrerequisites = $prerequisiteState['missing'] ?? collect();
+        }
+
+        return view('modules.show', [
+            'module' => $module,
+            'isEnrolled' => $isEnrolled,
+            'lessonCompletions' => $lessonCompletions,
+            'progress' => $progress,
+            'prerequisiteState' => $prerequisiteState,
+            'missingPrerequisites' => $missingPrerequisites,
+            'canManageModule' => $user->can('manage modules') && ModuleAccess::canManage($user, $module),
+            'canAssignModule' => ModuleAccess::canAssignLearners($user, $module),
+        ]);
+    }
+
+    public function edit(TrainingModule $module)
+    {
+        $this->authorizeModuleManagement($module);
+
+        $categories = Category::orderBy('name')->pluck('name', 'id');
+        $departments = Department::orderBy('name')->get();
+        $advisorOptions = User::whereHas('roles', fn ($q) => $q->whereIn('name', ['instructor', 'instructor_manager']))->orderBy('name')->get(['id', 'name']);
+        $selectedAdvisors = $module->advisors()->pluck('users.id')->all();
+
+        // Courses that already depend on this one are excluded, so a
+        // prerequisite chain can never loop back on itself.
+        $prerequisiteOptions = app(PrerequisiteService::class)->selectableModules($module);
+        $selectedPrerequisites = $module->prerequisites()->pluck('training_modules.id')->all();
+
+        return view('modules.edit', compact(
+            'module',
+            'categories',
+            'departments',
+            'advisorOptions',
+            'selectedAdvisors',
+            'prerequisiteOptions',
+            'selectedPrerequisites'
+        ));
+    }
+
+    public function update(Request $request, TrainingModule $module)
+    {
+        $this->authorizeModuleManagement($module);
+
+        $data = $request->validate([
+            'title' => ['required', 'string', 'max:255'],
+            'category_id' => ['required', 'exists:categories,id'],
+            'department_id' => ['nullable', 'exists:departments,id'],
+            'advisors' => ['nullable', 'array'],
+            'advisors.*' => ['integer', 'exists:users,id'],
+            'description' => ['nullable', 'string'],
+            'training_topics' => ['nullable', 'string', 'max:10000'],
+            'learning_outcomes' => ['nullable', 'string', 'max:10000'],
+            'methodology' => ['nullable', 'string', 'max:10000'],
+            'target_audience' => ['nullable', 'string', 'max:10000'],
+            'modality' => ['nullable', 'string', 'max:100'],
+            'start_date_description' => ['nullable', 'string', 'max:255'],
+            'difficulty_level' => ['nullable', Rule::in(['Beginner', 'Intermediate', 'Advanced'])],
+            'certificate_description' => ['nullable', 'string', 'max:255'],
+            'provider_name' => ['nullable', 'string', 'max:255'],
+            'duration_minutes' => ['nullable', 'integer', 'min:1'],
+            'status' => ['required', Rule::in(['draft', 'published', 'archived'])],
+            'course_type' => ['required', Rule::in(['sequential', 'free'])],
+            'assignment_submission_required' => ['nullable', 'boolean'],
+            'peer_feedback_required' => ['nullable', 'boolean'],
+            'prerequisites' => ['nullable', 'array'],
+            'prerequisites.*' => ['integer', 'exists:training_modules,id'],
+            'pdf_files' => ['nullable', 'array', 'max:20'],
+            'pdf_files.*' => ['file', 'mimes:pdf', 'max:10240'],
+            'video_files' => ['nullable', 'array', 'max:10'],
+            'video_files.*' => ['file', 'mimes:mp4,webm', 'max:30720'],
+            'youtube_link' => ['nullable', 'url', 'max:255'],
+            'remove_media' => ['nullable', 'array'],
+            'remove_media.*' => ['integer'],
+            'media_titles' => ['nullable', 'array'],
+            'media_titles.*' => ['nullable', 'string', 'max:255'],
+        ]);
+
+        // A course may not require itself, directly or through a chain —
+        // otherwise neither course could ever be started.
+        $invalidPrerequisites = app(PrerequisiteService::class)
+            ->invalidPrerequisiteIds($module, $request->input('prerequisites', []));
+
+        if ($invalidPrerequisites !== []) {
+            return redirect()
+                ->back()
+                ->withInput()
+                ->with('error', 'A course cannot require itself, directly or through another course. Please choose different prerequisites.');
+        }
+
+        // Handle YouTube link
+        if ($request->filled('youtube_link')) {
+            $data['youtube_link'] = $this->extractYouTubeId($request->youtube_link)
+                ? $request->youtube_link
+                : null;
+        } elseif ($request->has('youtube_link') && empty($request->youtube_link)) {
+            $data['youtube_link'] = null;
+        }
+
+        unset($data['pdf_files'], $data['video_files'], $data['remove_media'], $data['media_titles'], $data['prerequisites']);
+        $data['assignment_submission_required'] = $request->boolean('assignment_submission_required');
+        $data['peer_feedback_required'] = $request->boolean('peer_feedback_required');
+
+        $module->update($data);
+
+        // Files ticked for deletion first, then renames, then anything added.
+        app(MediaService::class)->removeByIds($module, $request->input('remove_media', []));
+        app(MediaService::class)->updateTitles($module, $request->input('media_titles', []));
+        $this->storeUploads($module, $request);
+
+        // Advisors are the people a learner can ask for help on this course.
+        if ($request->has('advisors')) {
+            $module->advisors()->syncWithPivotValues(
+                $request->input('advisors', []),
+                ['assigned_by' => $request->user()->id]
+            );
+        }
+
+        // Prerequisites decide who is allowed to enrol in this course.
+        $module->prerequisites()->sync(
+            collect($request->input('prerequisites', []))->map(fn ($id) => (int) $id)->unique()->all()
+        );
+
+        return redirect()
+            ->route('modules.show', $module)
+            ->with('status', 'Training module updated.');
+    }
+
+    /**
+     * Save the PDFs and videos picked in the module form as media rows, so a
+     * course can hold several handouts and several intro videos at once.
+     */
+    private function storeUploads(TrainingModule $module, Request $request): void
+    {
+        $media = app(MediaService::class);
+
+        $media->storeFiles($module, $request->file('pdf_files', []), MediaItem::KIND_DOCUMENT, 'modules/pdfs');
+        $media->storeFiles($module, $request->file('video_files', []), MediaItem::KIND_VIDEO, 'modules/videos');
+    }
+
+    public function destroy(TrainingModule $module)
+    {
+        $this->authorizeModuleManagement($module);
+
+        // Every stored video and document goes with the module.
+        app(MediaService::class)->deleteAll($module);
+
+        $module->delete();
+
+        return redirect()
+            ->route('modules.index')
+            ->with('status', 'Training module removed.');
+    }
+
+    public function publish(TrainingModule $module)
+    {
+        $this->authorizeModuleManagement($module);
+
+        $module->update(['status' => 'published']);
+
+        return redirect()
+            ->route('modules.show', $module)
+            ->with('status', 'Training module published.');
+    }
+
+    /**
+     * Extract YouTube video ID from URL
+     */
+    private function extractYouTubeId($url)
+    {
+        if (empty($url)) {
+            return false;
+        }
+
+        // Pattern to match YouTube URLs
+        $pattern = '/(?:youtube\.com\/(?:[^\/]+\/.+\/|(?:v|e(?:mbed)?)\/|.*[?&]v=)|youtu\.be\/)([^"&?\/\s]{11})/';
+        
+        if (preg_match($pattern, $url, $matches)) {
+            return $matches[1];
+        }
+
+        return false;
+    }
+
+    private function authorizeModuleManagement(TrainingModule $module): void
+    {
+        abort_unless(ModuleAccess::canManage(request()->user(), $module), 403);
+    }
+}
+
+
+===== LessonController.php =====
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Lesson;
+use App\Models\LessonCompletion;
+use App\Models\MediaItem;
+use App\Models\TrainingModule;
+use Illuminate\Http\Request;
+use App\Services\MediaService;
+use App\Support\ModuleAccess;
+use Illuminate\Support\Facades\Storage;
+
+class LessonController extends Controller
+{
+    public function __construct()
+    {
+        $this->middleware('permission:manage lessons')->except(['show', 'complete', 'index']);
+    }
+
+    public function index(Request $request)
+    {
+        $user = $request->user();
+        $search = trim((string) $request->get('search'));
+
+        // Instructors only see lessons in courses they manage; admins see the lot.
+        $moduleIds = $user->hasRole('admin')
+            ? null
+            : app(\App\Services\InstructorInsightsService::class)->managedModuleIds($user);
+
+        $query = Lesson::query()
+            ->with(['module.category', 'module.creator', 'module.advisors', 'creator'])
+            ->withCount('quizzes')
+            ->when($moduleIds !== null, fn ($scoped) => $scoped->whereIn('training_module_id', $moduleIds))
+            ->when($search !== '', function ($query) use ($search) {
+                $query->where(function ($matching) use ($search) {
+                    $matching->where('title', 'like', "%{$search}%")
+                        ->orWhere('content', 'like', "%{$search}%")
+                        ->orWhereHas('module', fn ($module) => $module->where('title', 'like', "%{$search}%"));
+                });
+            })
+            ->orderBy('training_module_id')
+            ->orderBy('order');
+
+        $lessons = $query->get();
+
+        // Group by course so the page reads as a syllabus, not a flat dump.
+        $courses = $lessons
+            ->groupBy('training_module_id')
+            ->map(function ($rows) use ($user) {
+                $module = $rows->first()->module;
+
+                return [
+                    'module' => $module,
+                    'lessons' => $rows,
+                    'minutes' => (int) $rows->sum('estimated_minutes'),
+                    'quizzes' => (int) $rows->sum('quizzes_count'),
+                    'editable' => $rows->filter(fn (Lesson $lesson) => $lesson->canBeEditedBy($user))->count(),
+                ];
+            })
+            ->sortBy(fn ($course) => $course['module']->title)
+            ->values();
+
+        $editableCount = $lessons->filter(fn (Lesson $lesson) => $lesson->canBeEditedBy($user))->count();
+
+        return view('lessons.index', [
+            'courses' => $courses,
+            'search' => $search,
+            'stats' => [
+                'courses' => $courses->count(),
+                'lessons' => $lessons->count(),
+                'minutes' => (int) $lessons->sum('estimated_minutes'),
+                'quizzes' => (int) $lessons->sum('quizzes_count'),
+                'editable' => $editableCount,
+            ],
+        ]);
+    }
+
+    public function show(TrainingModule $module, Lesson $lesson)
+    {
+        $user = auth()->user();
+
+        abort_if($lesson->training_module_id !== $module->id, 404);
+
+        // Ensure learner is enrolled for this module
+        if ($user->hasRole('learner')) {
+            $assignment = \App\Models\AssignedModule::where('training_module_id', $module->id)
+                ->where('user_id', $user->id)
+                ->first();
+
+            if (! $assignment) {
+                return redirect()->route('modules.show', $module)
+                    ->with('error', 'You are not enrolled in this module or your enrollment is pending approval.');
+            }
+
+            if ($module->course_type === 'sequential' && ! $this->lessonIsUnlocked($module, $lesson, $user->id)) {
+                return redirect()->route('modules.show', $module)->with('error', 'Complete and receive approval for the previous lesson first.');
+            }
+        }
+
+        $completion = LessonCompletion::where('user_id', $user->id)
+            ->where('lesson_id', $lesson->id)
+            ->first();
+
+        // Only a submission awaiting review blocks the page. Approved lessons
+        // stay readable so learners can revise material they have finished.
+        if ($completion && $completion->status === 'pending') {
+            return view('retake_requests.locked', [
+                'type' => 'lesson',
+                'item' => $lesson,
+                'module' => $module,
+                'existingRequest' => (object) [
+                    'status' => 'pending',
+                    'created_at' => $completion->created_at,
+                ],
+                'isCompletionRequest' => true,
+            ]);
+        }
+
+        return view('lessons.show', compact('module', 'lesson', 'completion'));
+    }
+
+    /**
+     * Mark a lesson as completed by the authenticated user.
+     */
+    public function complete(TrainingModule $module, Lesson $lesson)
+    {
+        $user = auth()->user();
+
+        abort_unless($user->hasRole('learner') && ! $user->hasRole('admin'), 403, 'Only learners can submit lesson completion.');
+
+        // ensure lesson belongs to module
+        abort_if($lesson->training_module_id !== $module->id, 404);
+
+        // User must be enrolled/assigned
+        $assignment = \App\Models\AssignedModule::where('training_module_id', $module->id)
+            ->where('user_id', $user->id)
+            ->with('assigner') // Eager load assigner
+            ->first();
+
+        if (!$assignment) {
+            return redirect()->back()->with('error', 'You are not enrolled in this module.');
+        }
+
+        if ($module->course_type === 'sequential' && ! $this->lessonIsUnlocked($module, $lesson, $user->id)) {
+            abort(403, 'Complete and receive approval for the previous lesson first.');
+        }
+
+        if ($lesson->quizzes()->whereDoesntHave('attempts', fn ($q) => $q->where('user_id', $user->id)->where('status', 'passed'))->exists()) {
+            return redirect()->route('modules.lessons.show', [$module, $lesson])->with('error', 'Pass this lesson’s quiz before submitting the lesson for approval.');
+        }
+
+        $completion = LessonCompletion::firstOrNew([
+            'user_id' => $user->id,
+            'training_module_id' => $module->id,
+            'lesson_id' => $lesson->id,
+        ]);
+
+        if ($completion->exists && $completion->status === 'approved') {
+            if (request()->wantsJson() || request()->ajax()) {
+                return response()->json([
+                    'training_module_id' => $module->id,
+                    'status' => 'approved',
+                ]);
+            }
+
+            return redirect()
+                ->route('modules.lessons.show', [$module, $lesson])
+                ->with('status', 'This lesson is already approved.');
+        }
+
+        $isNewSubmission = ! $completion->exists || $completion->status === 'rejected';
+
+        if ($isNewSubmission) {
+            $completion->status = 'pending';
+            $completion->rejection_reason = null;
+            $completion->reviewed_by = null;
+            $completion->reviewed_at = null;
+            $completion->save();
+
+            app(\App\Services\NotificationService::class)->lessonSubmitted($completion);
+        }
+
+        $progress = app(\App\Services\ProgressService::class)->recalculate($user->id, $module->id);
+
+        if (request()->wantsJson() || request()->ajax()) {
+            return response()->json([
+                'training_module_id' => $module->id,
+                'completed_lessons' => $progress->completed_lessons,
+                'total_lessons' => $progress->total_lessons,
+                'percentage' => $progress->percentage,
+                'status' => $completion->status,
+                'assignment_status' => $assignment->status,
+            ]);
+        }
+
+        return redirect()
+            ->route('modules.lessons.show', [$module, $lesson])
+            ->with('status', 'Lesson submitted. Waiting for your instructor to review it.');
+    }
+
+    private function lessonIsUnlocked(TrainingModule $module, Lesson $lesson, int $userId): bool
+    {
+        $lessons = $module->lessons()->get();
+        foreach ($lessons as $candidate) {
+            if ($candidate->id === $lesson->id) return true;
+            $approved = LessonCompletion::where('user_id', $userId)->where('lesson_id', $candidate->id)->where('status', 'approved')->exists();
+            $quizzesPassed = !$candidate->quizzes()->exists() || !$candidate->quizzes()->whereDoesntHave('attempts', fn ($q) => $q->where('user_id', $userId)->where('status', 'passed'))->exists();
+            if (!$approved || !$quizzesPassed) return false;
+        }
+        return false;
+    }
+
+    public function create(Request $request)
+    {
+        $user = $request->user();
+
+        // Authors and advisors may add lessons; a course you only enrolled
+        // learners into is not yours to write content for.
+        $modules = TrainingModule::query()
+            ->when(! $user->hasRole('admin'), function ($query) use ($user) {
+                $query->where('created_by', $user->id)
+                    ->orWhereHas('advisors', fn ($advisor) => $advisor->whereKey($user->id));
+            })
+            ->orderBy('title')->pluck('title', 'id');
+        $selectedModule = $request->integer('module_id');
+        if ($selectedModule) {
+            $this->authorizeModuleManagement(TrainingModule::findOrFail($selectedModule));
+        }
+
+        return view('lessons.create', [
+            'modules' => $modules,
+            'selectedModule' => $selectedModule,
+        ]);
+    }
+
+    public function store(Request $request)
+    {
+        $data = $request->validate([
+            'training_module_id' => ['required', 'exists:training_modules,id'],
+            'title' => ['required', 'string', 'max:255'],
+            'content' => ['nullable', 'string'],
+            // A lesson can hold as many handouts and videos as it needs.
+            'pdf_files' => ['nullable', 'array', 'max:20'],
+            'pdf_files.*' => ['file', 'mimes:pdf', 'max:10240'], // 10MB each
+            'video_files' => ['nullable', 'array', 'max:10'],
+            'video_files.*' => ['file', 'mimes:mp4,webm', 'max:30720'], // Browser-playable MP4/WebM, 30MB each
+            'youtube_link' => ['nullable', 'url', 'max:255'],
+            'youtube_links' => ['nullable', 'array'],
+            'youtube_links.*' => ['nullable', 'url', 'max:255'],
+            'attachment_path' => ['nullable', 'string', 'max:255'],
+            'order' => ['nullable', 'integer', 'min:0'],
+            'estimated_minutes' => ['nullable', 'integer', 'min:1'],
+        ]);
+        $module = TrainingModule::findOrFail($data['training_module_id']);
+        $this->authorizeModuleManagement($module);
+
+        // Handle YouTube links (single and multiple)
+        $links = [];
+        if ($request->filled('youtube_link')) {
+            $links[] = $request->youtube_link;
+        }
+        if ($request->filled('youtube_links')) {
+            $links = array_merge($links, array_filter($request->youtube_links));
+        }
+        $links = array_values(array_unique(array_filter($links)));
+
+        $data['youtube_link'] = $links[0] ?? null; // keep first for backward compatibility
+        $data['youtube_links'] = !empty($links) ? json_encode($links) : null;
+
+        // Uploads live in media_items, never on the lesson row.
+        unset($data['pdf_files'], $data['video_files']);
+
+        $data['created_by'] = $request->user()->id;
+
+        $lesson = Lesson::create($data);
+
+        $this->storeUploads($lesson, $request);
+
+        // Tasks changed: refresh totals for everyone enrolled.
+        app(\App\Services\ProgressService::class)->recalculateForModule($lesson->training_module_id);
+
+        return redirect()
+            ->route('modules.show', $lesson->module)
+            ->with('status', 'Lesson created.');
+    }
+
+    public function edit(Lesson $lesson)
+    {
+        abort_unless($lesson->canBeEditedBy(request()->user()), 403, 'Only the lesson author, the course advisor or an administrator can change this lesson.');
+        $modules = TrainingModule::orderBy('title')->pluck('title', 'id');
+
+        return view('lessons.edit', compact('lesson', 'modules'));
+    }
+
+    public function update(Request $request, Lesson $lesson)
+    {
+        abort_unless($lesson->canBeEditedBy(request()->user()), 403, 'Only the lesson author, the course advisor or an administrator can change this lesson.');
+        $data = $request->validate([
+            'training_module_id' => ['required', 'exists:training_modules,id'],
+            'title' => ['required', 'string', 'max:255'],
+            'content' => ['nullable', 'string'],
+            'pdf_files' => ['nullable', 'array', 'max:20'],
+            'pdf_files.*' => ['file', 'mimes:pdf', 'max:10240'],
+            'video_files' => ['nullable', 'array', 'max:10'],
+            'video_files.*' => ['file', 'mimes:mp4,webm', 'max:30720'],
+            'youtube_link' => ['nullable', 'url', 'max:255'],
+            'youtube_links' => ['nullable', 'array'],
+            'youtube_links.*' => ['nullable', 'url', 'max:255'],
+            'attachment_path' => ['nullable', 'string', 'max:255'],
+            'order' => ['nullable', 'integer', 'min:0'],
+            'estimated_minutes' => ['nullable', 'integer', 'min:1'],
+            'remove_media' => ['nullable', 'array'],
+            'remove_media.*' => ['integer'],
+            'media_titles' => ['nullable', 'array'],
+            'media_titles.*' => ['nullable', 'string', 'max:255'],
+        ]);
+        $this->authorizeModuleManagement(TrainingModule::findOrFail($data['training_module_id']));
+
+        // Handle YouTube links (single and multiple)
+        $links = [];
+        if ($request->filled('youtube_link')) {
+            $links[] = $request->youtube_link;
+        }
+        if ($request->filled('youtube_links')) {
+            $links = array_merge($links, array_filter($request->youtube_links));
+        }
+        $links = array_values(array_unique(array_filter($links)));
+
+        if ($request->has('youtube_link') && empty($request->youtube_link) && empty($request->youtube_links)) {
+            $data['youtube_link'] = null;
+            $data['youtube_links'] = null;
+        } else {
+            $data['youtube_link'] = $links[0] ?? null; // keep first for backward compatibility
+            $data['youtube_links'] = !empty($links) ? json_encode($links) : null;
+        }
+
+        unset($data['pdf_files'], $data['video_files'], $data['remove_media'], $data['media_titles']);
+
+        $lesson->update($data);
+
+        // Files ticked for deletion first, then renames, then anything added.
+        app(MediaService::class)->removeByIds($lesson, $request->input('remove_media', []));
+        app(MediaService::class)->updateTitles($lesson, $request->input('media_titles', []));
+        $this->storeUploads($lesson, $request);
+
+        return redirect()
+            ->route('modules.show', $lesson->module)
+            ->with('status', 'Lesson updated.');
+    }
+
+    /**
+     * Save the PDFs and videos picked in the lesson form as media rows, so a
+     * lesson can hold several handouts and several videos at once.
+     */
+    private function storeUploads(Lesson $lesson, Request $request): void
+    {
+        $media = app(MediaService::class);
+
+        $media->storeFiles($lesson, $request->file('pdf_files', []), MediaItem::KIND_DOCUMENT, 'lessons/pdfs');
+        $media->storeFiles($lesson, $request->file('video_files', []), MediaItem::KIND_VIDEO, 'lessons/videos');
+    }
+
+    public function destroy(Lesson $lesson)
+    {
+        $module = $lesson->module;
+        abort_unless($lesson->canBeEditedBy(request()->user()), 403, 'Only the lesson author, the course advisor or an administrator can change this lesson.');
+
+        // Delete associated files
+        if ($lesson->video_path && Storage::disk('public')->exists($lesson->video_path)) {
+            Storage::disk('public')->delete($lesson->video_path);
+        }
+        if ($lesson->pdf_file_path && Storage::disk('public')->exists($lesson->pdf_file_path)) {
+            Storage::disk('public')->delete($lesson->pdf_file_path);
+        }
+
+        // Every stored video and document goes with the lesson.
+        app(MediaService::class)->deleteAll($lesson);
+
+        $lesson->delete();
+
+        // A task was removed: shrink the totals for enrolled learners.
+        app(\App\Services\ProgressService::class)->recalculateForModule($module->id);
+
+        return redirect()
+            ->route('modules.show', $module)
+            ->with('status', 'Lesson removed.');
+    }
+
+    /**
+     * Extract YouTube video ID from URL
+     */
+    private function extractYouTubeId($url)
+    {
+        if (empty($url)) {
+            return false;
+        }
+
+        // Pattern to match YouTube URLs
+        $pattern = '/(?:youtube\.com\/(?:[^\/]+\/.+\/|(?:v|e(?:mbed)?)\/|.*[?&]v=)|youtu\.be\/)([^"&?\/\s]{11})/';
+        
+        if (preg_match($pattern, $url, $matches)) {
+            return $matches[1];
+        }
+
+        return false;
+    }
+
+    private function authorizeModuleManagement(TrainingModule $module): void
+    {
+        $user = request()->user();
+
+        if (ModuleAccess::canManage($user, $module)) {
+            return;
+        }
+
+        // A manager can appoint an advisor to a course; the advisor may then
+        // write and edit that course's lessons without owning the course.
+        abort_unless($module->advisors()->whereKey($user->id)->exists(), 403);
+    }
+}
+
+
+===== QuizController.php =====
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Quiz;
+use App\Models\QuizAttempt;
+use App\Services\QuizAttemptService;
+use Illuminate\Support\Facades\Schema;
+use App\Models\TrainingModule;
+use App\Models\UserAnswer;
+use Illuminate\Http\Request;
+
+class QuizController extends Controller
+{
+    public function __construct()
+    {
+        $this->middleware('permission:manage quizzes')->except(['take', 'submit']);
+    }
+
+    /**
+     * Quizzes grouped the way they are actually taught: course, then lesson.
+     * Each quiz carries its own attempt numbers so the list doubles as a
+     * health report.
+     */
+    public function index(Request $request)
+    {
+        $user = $request->user();
+        $search = trim((string) $request->get('search'));
+
+        $moduleIds = $user->hasRole('admin')
+            ? null
+            : app(\App\Services\InstructorInsightsService::class)->managedModuleIds($user);
+
+        $quizzes = Quiz::query()
+            ->with(['module.category', 'lesson'])
+            ->withCount('questions')
+            ->when($moduleIds !== null, fn ($scoped) => $scoped->whereIn('training_module_id', $moduleIds))
+            ->when($search !== '', function ($query) use ($search) {
+                $query->where(function ($matching) use ($search) {
+                    $matching->where('title', 'like', "%{$search}%")
+                        ->orWhereHas('module', fn ($module) => $module->where('title', 'like', "%{$search}%"));
+                });
+            })
+            ->orderBy('training_module_id')
+            ->orderBy('lesson_id')
+            ->orderBy('title')
+            ->get();
+
+        $attempts = QuizAttempt::query()
+            ->whereIn('quiz_id', $quizzes->pluck('id'))
+            ->whereNotNull('submitted_at')
+            ->select('quiz_id')
+            ->selectRaw('COUNT(*) as attempts')
+            ->selectRaw('COUNT(DISTINCT user_id) as takers')
+            ->selectRaw("SUM(CASE WHEN status = 'passed' THEN 1 ELSE 0 END) as passed")
+            ->selectRaw("SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) as failed")
+            ->selectRaw('AVG(score) as average')
+            ->groupBy('quiz_id')
+            ->get()
+            ->keyBy('quiz_id');
+
+        $rows = $quizzes->map(function (Quiz $quiz) use ($attempts) {
+            $stat = $attempts->get($quiz->id);
+            $total = (int) ($stat->attempts ?? 0);
+            $passed = (int) ($stat->passed ?? 0);
+
+            return [
+                'quiz' => $quiz,
+                'attempts' => $total,
+                'takers' => (int) ($stat->takers ?? 0),
+                'passed' => $passed,
+                'failed' => (int) ($stat->failed ?? 0),
+                'average' => $stat && $stat->average !== null ? round((float) $stat->average, 1) : null,
+                'pass_rate' => $total > 0 ? round(($passed / $total) * 100, 1) : null,
+                'advice' => $this->quizAdvice($quiz, $total, $total > 0 ? round(($passed / $total) * 100, 1) : null),
+            ];
+        });
+
+        // Course -> lesson -> quizzes. Quizzes with no lesson sit in a
+        // "course-level" bucket at the end of their course.
+        $courses = $rows
+            ->groupBy(fn (array $row) => $row['quiz']->training_module_id)
+            ->map(function ($quizRows) {
+                $module = $quizRows->first()['quiz']->module;
+
+                $byLesson = $quizRows
+                    ->groupBy(fn (array $row) => $row['quiz']->lesson_id ?? 0)
+                    ->map(fn ($group) => [
+                        'lesson' => $group->first()['quiz']->lesson,
+                        'rows' => $group->values(),
+                    ])
+                    ->sortBy(fn (array $group) => $group['lesson']?->order ?? PHP_INT_MAX)
+                    ->values();
+
+                return [
+                    'module' => $module,
+                    'lessons' => $byLesson,
+                    'quizzes' => $quizRows->count(),
+                    'attempts' => (int) $quizRows->sum('attempts'),
+                    'questions' => (int) $quizRows->sum(fn (array $row) => $row['quiz']->questions_count),
+                ];
+            })
+            ->sortBy(fn (array $course) => $course['module']->title ?? '')
+            ->values();
+
+        $allAttempts = (int) $rows->sum('attempts');
+        $allPassed = (int) $rows->sum('passed');
+
+        return view('quizzes.index', [
+            'courses' => $courses,
+            'search' => $search,
+            'stats' => [
+                'quizzes' => $rows->count(),
+                'questions' => (int) $rows->sum(fn (array $row) => $row['quiz']->questions_count),
+                'attempts' => $allAttempts,
+                'pass_rate' => $allAttempts > 0 ? round(($allPassed / $allAttempts) * 100, 1) : 0,
+            ],
+        ]);
+    }
+
+    /**
+     * One practical suggestion per quiz, from its own numbers. Deterministic
+     * on purpose: the same data always gives the same advice.
+     */
+    private function quizAdvice(Quiz $quiz, int $attempts, ?float $passRate): ?array
+    {
+        if ($quiz->questions_count === 0) {
+            return [
+                'tone' => 'warning',
+                'text' => __('No questions yet. A quiz without questions blocks the lesson it belongs to.'),
+            ];
+        }
+
+        if ($quiz->lesson_id === null) {
+            return [
+                'tone' => 'tip',
+                'text' => __('Not attached to a lesson, so learners may reach it late. Attach it to the lesson it tests.'),
+            ];
+        }
+
+        if ($attempts === 0) {
+            return [
+                'tone' => 'tip',
+                'text' => __('Nobody has attempted this yet. Check it sits after the lesson it tests, and that the course is published.'),
+            ];
+        }
+
+        if ($passRate !== null && $passRate < 50) {
+            return [
+                'tone' => 'warning',
+                'text' => __(':rate% of attempts pass. Read the hardest questions again and consider lowering the pass mark of :mark%.', [
+                    'rate' => $passRate,
+                    'mark' => $quiz->passing_score,
+                ]),
+            ];
+        }
+
+        if ($passRate !== null && $passRate < 75) {
+            return [
+                'tone' => 'tip',
+                'text' => __('Borderline: :rate% pass. Add one more question on the topic learners get wrong.', ['rate' => $passRate]),
+            ];
+        }
+
+        return [
+            'tone' => 'good',
+            'text' => __('Healthy: :rate% of :count attempts pass.', ['rate' => $passRate, 'count' => $attempts]),
+        ];
+    }
+
+    public function create()
+    {
+        $modules = TrainingModule::orderBy('title')->pluck('title', 'id');
+        $selectedModule = request()->integer('module_id');
+        $lessons = $selectedModule ? \App\Models\Lesson::where('training_module_id', $selectedModule)->orderBy('order')->get() : collect();
+
+        return view('quizzes.create', compact('modules', 'selectedModule', 'lessons'));
+    }
+
+    public function store(Request $request)
+    {
+        $data = $request->validate([
+            'training_module_id' => ['required', 'exists:training_modules,id'],
+            'lesson_id' => ['nullable', 'exists:lessons,id'],
+            'title' => ['required', 'string', 'max:255'],
+            'passing_score' => ['required', 'integer', 'min:1', 'max:100'],
+        ]);
+
+        if (!empty($data['lesson_id']) && !\App\Models\Lesson::where('id', $data['lesson_id'])->where('training_module_id', $data['training_module_id'])->exists()) {
+            return back()->withInput()->withErrors(['lesson_id' => 'Choose a lesson from the selected course.']);
+        }
+
+        $quiz = Quiz::create($data);
+
+        return redirect()
+            ->route('quizzes.edit', $quiz)
+            ->with('status', 'Quiz created. Add questions below.');
+    }
+
+    public function edit(Quiz $quiz)
+    {
+        $quiz->load('questions.options', 'module');
+
+        return view('quizzes.edit', compact('quiz'));
+    }
+
+    public function update(Request $request, Quiz $quiz)
+    {
+        $data = $request->validate([
+            'title' => ['required', 'string', 'max:255'],
+            'passing_score' => ['required', 'integer', 'min:1', 'max:100'],
+            'time_limit_minutes' => ['nullable', 'integer', 'min:1', 'max:600'],
+            'attempts_allowed' => ['nullable', 'integer', 'min:0', 'max:100'],
+            'cooldown_minutes' => ['nullable', 'integer', 'min:0', 'max:10080'],
+            'shuffle_questions' => ['nullable', 'boolean'],
+            'shuffle_options' => ['nullable', 'boolean'],
+        ]);
+
+        $data['attempts_allowed'] = $data['attempts_allowed'] ?? 0;
+        $data['cooldown_minutes'] = $data['cooldown_minutes'] ?? 0;
+        $data['shuffle_questions'] = $request->boolean('shuffle_questions');
+        $data['shuffle_options'] = $request->boolean('shuffle_options');
+
+        $quiz->update($data);
+
+        return redirect()
+            ->route('quizzes.index')
+            ->with('status', 'Quiz updated.');
+    }
+
+    public function destroy(Quiz $quiz)
+    {
+        $quiz->delete();
+
+        return redirect()
+            ->route('quizzes.index')
+            ->with('status', 'Quiz removed.');
+    }
+
+    public function take(Quiz $quiz)
+    {
+        $quiz->load('questions.options');
+        
+        $user = auth()->user();
+        
+        // Only enrolled learners may sit a quiz. Instructors and admins are
+        // excluded even when they can manage the module.
+        if (! $user->hasRole('learner') || $user->hasRole('admin')) {
+            return redirect()->route('modules.show', $quiz->module)
+                ->with('error', 'Only enrolled learners can take quizzes.');
+        }
+
+        $assignment = \App\Models\AssignedModule::where('training_module_id', $quiz->training_module_id)
+            ->where('user_id', $user->id)
+            ->first();
+
+        if (! $assignment) {
+            return redirect()->route('modules.show', $quiz->module)
+                ->with('error', 'You are not enrolled in this module or your enrollment is pending approval.');
+        }
+
+        if ($quiz->module->course_type === 'sequential' && !$quiz->lesson_id) {
+            foreach ($quiz->module->lessons as $courseLesson) {
+                $approved = \App\Models\LessonCompletion::where('user_id', $user->id)->where('lesson_id', $courseLesson->id)->where('status', 'approved')->exists();
+                $passed = !$courseLesson->quizzes()->exists() || !$courseLesson->quizzes()->whereDoesntHave('attempts', fn ($q) => $q->where('user_id', $user->id)->where('status', 'passed'))->exists();
+                if (!$approved || !$passed) return redirect()->route('modules.show', $quiz->module)->with('error', 'Complete every lesson and its quiz before taking the final course quiz.');
+            }
+        }
+
+        if ($quiz->lesson_id && $quiz->module->course_type === 'sequential') {
+            $lesson = $quiz->lesson;
+            foreach ($quiz->module->lessons as $candidate) {
+                if ($candidate->id === $lesson->id) break;
+                $approved = \App\Models\LessonCompletion::where('user_id', $user->id)->where('lesson_id', $candidate->id)->where('status', 'approved')->exists();
+                $passed = !$candidate->quizzes()->exists() || !$candidate->quizzes()->whereDoesntHave('attempts', fn ($q) => $q->where('user_id', $user->id)->where('status', 'passed'))->exists();
+                if (!$approved || !$passed) return redirect()->route('modules.show', $quiz->module)->with('error', 'Complete and receive approval for the previous lesson first.');
+            }
+        }
+        
+        // Check if user has already passed this quiz
+        // Get all user answers for this quiz
+        $userAnswers = \App\Models\UserAnswer::where('user_id', $user->id)
+            ->whereIn('question_id', $quiz->questions->pluck('id'))
+            ->get();
+            
+        if ($userAnswers->isNotEmpty()) {
+            // Calculate score
+            $correctAnswers = 0;
+            $totalQuestions = $quiz->questions->count();
+            
+            foreach ($userAnswers as $answer) {
+                $question = $quiz->questions->find($answer->question_id);
+                if ($question && $question->options->count() > 0) {
+                     $correctOption = $question->options->where('is_correct', true)->first();
+                     if ($correctOption && $answer->selected_option_id == $correctOption->id) {
+                         $correctAnswers++;
+                     }
+                }
+            }
+            
+            $score = $totalQuestions > 0 ? ($correctAnswers / $totalQuestions) * 100 : 0;
+            
+            if ($score >= $quiz->passing_score) {
+                // Check for existing retake request
+                $existingRequest = \App\Models\RetakeRequest::where('user_id', $user->id)
+                    ->where('requestable_type', \App\Models\Quiz::class)
+                    ->where('requestable_id', $quiz->id)
+                    ->where('status', 'pending')
+                    ->first();
+
+                return view('retake_requests.locked', [
+                    'type' => 'quiz',
+                    'item' => $quiz,
+                    'module' => $quiz->module,
+                    'existingRequest' => $existingRequest
+                ]);
+            }
+        }
+
+        // R8: attempt cap, cooldown and the countdown all start here.
+        $attempts = app(QuizAttemptService::class);
+
+        if ($blocked = $attempts->blockReason($quiz, $user)) {
+            return redirect()->route('modules.show', $quiz->module)->with('error', $blocked);
+        }
+
+        $attempt = $attempts->start($quiz, $user);
+        $secondsRemaining = $attempts->secondsRemaining($attempt);
+
+        // Order is presentation only; grading stays keyed on question/option ids.
+        $quiz = $attempts->applyShuffle($quiz);
+
+        return view('quizzes.take', compact('quiz', 'attempt', 'secondsRemaining'));
+    }
+
+    public function submit(Request $request, Quiz $quiz)
+    {
+        $quiz->load('questions.options');
+
+        // Same rule as take(): nobody writes quiz progress without an enrollment.
+        $enrolled = \App\Models\AssignedModule::where('training_module_id', $quiz->training_module_id)
+            ->where('user_id', $request->user()->id)
+            ->exists();
+
+        if (! $request->user()->hasRole('learner') || $request->user()->hasRole('admin') || ! $enrolled) {
+            return redirect()->route('modules.show', $quiz->module)
+                ->with('error', 'Only enrolled learners can submit quizzes.');
+        }
+
+        if ($quiz->module->course_type === 'sequential' && !$this->quizIsUnlocked($quiz, $request->user()->id)) {
+            return redirect()->route('modules.show', $quiz->module)->with('error', 'Complete the required lessons before taking this quiz.');
+        }
+
+        if ($quiz->questions->isEmpty()) {
+            return redirect()
+                ->route('quizzes.take', $quiz)
+                ->with('status', 'This quiz does not have any questions yet.');
+        }
+
+        $validated = $request->validate([
+            'answers' => ['nullable', 'array'],
+            'answers.*' => ['nullable', 'integer', 'exists:question_options,id'],
+            'text_answers' => ['nullable', 'array'],
+            'text_answers.*' => ['nullable', 'string', 'max:2000'],
+        ]);
+
+        $answers = $validated['answers'] ?? [];
+        $textAnswers = $validated['text_answers'] ?? [];
+
+        // Auto-graded questions (MCQ)
+        $autoQuestions = $quiz->questions->filter(function ($q) {
+            return $q->options->count() > 0;
+        });
+
+        $totalAutoPoints = $autoQuestions->sum('points');
+        $earnedPoints = 0;
+
+        foreach ($quiz->questions as $question) {
+            // MCQ answer submitted
+            if ($question->options->count() > 0) {
+                $selectedOptionId = isset($answers[$question->id]) ? (int) $answers[$question->id] : null;
+
+                if ($selectedOptionId) {
+                    $update = [
+                        'selected_option_id' => $selectedOptionId,
+                    ];
+                    // Only include fields if columns exist to avoid SQL errors
+                    if (Schema::hasColumn('user_answers', 'text_answer')) {
+                        $update['text_answer'] = null;
+                    }
+                    if (Schema::hasColumn('user_answers', 'is_graded')) {
+                        $update['is_graded'] = true;
+                    }
+
+                    UserAnswer::updateOrCreate(
+                        [
+                            'user_id' => $request->user()->id,
+                            'question_id' => $question->id,
+                        ],
+                        $update
+                    );
+                }
+
+                $correctOption = $question->options->firstWhere('is_correct', true);
+                if ($correctOption && $selectedOptionId !== null && $selectedOptionId === (int) $correctOption->id) {
+                    $earnedPoints += $question->points;
+                }
+            } else {
+                // Short answer (store text for manual grading)
+                $text = isset($textAnswers[$question->id]) ? $textAnswers[$question->id] : null;
+                if ($text !== null) {
+                    $update = [
+                        'selected_option_id' => null,
+                    ];
+                    if (Schema::hasColumn('user_answers', 'text_answer')) {
+                        $update['text_answer'] = $text;
+                    }
+                    if (Schema::hasColumn('user_answers', 'is_graded')) {
+                        $update['is_graded'] = false;
+                    }
+
+                    UserAnswer::updateOrCreate(
+                        [
+                            'user_id' => $request->user()->id,
+                            'question_id' => $question->id,
+                        ],
+                        $update
+                    );
+                }
+            }
+        }
+
+        $percentageAuto = $totalAutoPoints > 0 ? round(($earnedPoints / $totalAutoPoints) * 100) : null;
+        $pendingGradingPoints = $quiz->questions->filter(fn($q)=> $q->options->count() === 0)->sum('points');
+        
+        $passed = $percentageAuto !== null ? ($percentageAuto >= $quiz->passing_score) : false;
+
+        // Record Attempt and update module-level progress
+        if ($percentageAuto !== null) {
+            // Close the sitting that take() opened instead of starting a new row.
+            $attemptService = app(QuizAttemptService::class);
+            $attempt = $attemptService->openAttempt($quiz, $request->user())
+                ?? $attemptService->start($quiz, $request->user());
+
+            $attempt = $attemptService->finish($attempt, (float) $percentageAuto, $passed);
+
+            // Progress comes from the task list (single source of truth).
+            $module = $quiz->module;
+            $progress = app(\App\Services\ProgressService::class)
+                ->recalculate($request->user()->id, $module->id);
+
+            app(\App\Services\NotificationService::class)->quizAttempted($attempt);
+        }
+
+        return view('quizzes.result', [
+            'quiz' => $quiz,
+            'percentage' => $percentageAuto,
+            'passed' => $passed,
+            'pendingGradingPoints' => $pendingGradingPoints,
+        ]);
+    }
+
+    public function results(Quiz $quiz)
+    {
+        $quiz->load('questions.options');
+        $userAnswers = \App\Models\UserAnswer::where('user_id', auth()->id())
+            ->whereIn('question_id', $quiz->questions->pluck('id'))
+            ->get()
+            ->keyBy('question_id');
+
+        return view('quizzes.results', [
+            'quiz' => $quiz,
+            'userAnswers' => $userAnswers,
+        ]);
+    }
+
+    private function quizIsUnlocked(Quiz $quiz, int $userId): bool
+    {
+        $lessons = $quiz->module->lessons;
+        if (!$quiz->lesson_id) {
+            foreach ($lessons as $lesson) {
+                $approved = \App\Models\LessonCompletion::where('user_id', $userId)->where('lesson_id', $lesson->id)->where('status', 'approved')->exists();
+                $passed = !$lesson->quizzes()->exists() || !$lesson->quizzes()->whereDoesntHave('attempts', fn ($q) => $q->where('user_id', $userId)->where('status', 'passed'))->exists();
+                if (!$approved || !$passed) return false;
+            }
+            return true;
+        }
+
+        foreach ($lessons as $lesson) {
+            if ($lesson->id === $quiz->lesson_id) return true;
+            $approved = \App\Models\LessonCompletion::where('user_id', $userId)->where('lesson_id', $lesson->id)->where('status', 'approved')->exists();
+            $passed = !$lesson->quizzes()->exists() || !$lesson->quizzes()->whereDoesntHave('attempts', fn ($q) => $q->where('user_id', $userId)->where('status', 'passed'))->exists();
+            if (!$approved || !$passed) return false;
+        }
+        return false;
+    }
+}
+
+
+===== CertificateController.php =====
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Certificate;
+use App\Models\TrainingModule;
+use App\Models\User;
+use App\Services\CertificateService;
+use Illuminate\Http\Request;
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Storage;
+
+class CertificateController extends Controller
+{
+    public function __construct()
+    {
+        $this->middleware('permission:view certificates')->only('index');
+    }
+
+    /**
+     * The signed-in user's own certificates.
+     */
+    public function index(Request $request)
+    {
+        $query = Certificate::with(['module', 'user'])
+            ->where('user_id', $request->user()->id)
+            ->latest();
+
+        if ($search = $request->get('search')) {
+            $query->whereHas('module', function ($q) use ($search) {
+                $q->where('title', 'like', "%{$search}%");
+            });
+        }
+
+        $certificates = $query->paginate(10)->appends(['search' => $search]);
+
+        return view('certificates.index', compact('certificates'));
+    }
+
+    /**
+     * Certificate management: admins see learner certificates, while
+     * instructors see certificates they issued or for modules they own.
+     */
+    public function adminIndex(Request $request)
+    {
+        $user = $request->user();
+        $isAdmin = $user->hasRole('admin');
+
+        $query = Certificate::with(['module', 'user.department', 'issuer'])->latest();
+
+        if ($isAdmin) {
+            $query->whereHas('user', fn ($q) => $q->role('learner'));
+        } else {
+            $query->where(function ($q) use ($user) {
+                $q->where('issued_by', $user->id)
+                    ->orWhereHas('module', function ($sub) use ($user) {
+                        $sub->where('created_by', $user->id);
+                    });
+            });
+        }
+
+        $filters = $request->validate([
+            'search' => ['nullable', 'string', 'max:100'],
+            'module_id' => ['nullable', 'integer', 'exists:training_modules,id'],
+            'department_id' => ['nullable', 'integer', 'exists:departments,id'],
+            'date_from' => ['nullable', 'date'],
+            'date_to' => ['nullable', 'date', 'after_or_equal:date_from'],
+        ]);
+
+        if ($search = $filters['search'] ?? null) {
+            $query->where(function ($q) use ($search) {
+                $q->whereHas('user', function ($uq) use ($search) {
+                    $uq->where('name', 'like', "%{$search}%");
+                })->orWhereHas('module', function ($mq) use ($search) {
+                    $mq->where('title', 'like', "%{$search}%");
+                });
+            });
+        }
+
+        if ($isAdmin) {
+            $query->when($filters['module_id'] ?? null, fn ($q, $moduleId) => $q->where('training_module_id', $moduleId))
+                ->when($filters['department_id'] ?? null, fn ($q, $departmentId) => $q->whereHas('user', fn ($uq) => $uq->where('department_id', $departmentId)))
+                ->when($filters['date_from'] ?? null, fn ($q, $date) => $q->whereDate('issued_at', '>=', $date))
+                ->when($filters['date_to'] ?? null, fn ($q, $date) => $q->whereDate('issued_at', '<=', $date));
+        }
+
+        $certificates = $query->paginate(20)->appends($filters);
+        $modules = $isAdmin ? TrainingModule::orderBy('title')->get(['id', 'title']) : collect();
+        $departments = $isAdmin ? \App\Models\Department::orderBy('name')->get(['id', 'name']) : collect();
+
+        return view('certificates.admin', compact('certificates', 'isAdmin', 'modules', 'departments', 'filters'));
+    }
+
+    /**
+     * Issue a certificate manually. The expiry date is optional — an empty
+     * value means the certificate never expires.
+     */
+    public function issue(Request $request, User $user, TrainingModule $module)
+    {
+        $data = $request->validate([
+            'valid_until' => ['nullable', 'date', 'after:today'],
+        ], [
+            'valid_until.after' => 'The expiry date must be in the future.',
+        ]);
+
+        $cycleNumber = (int) (\App\Models\AssignedModule::where('user_id', $user->id)
+            ->where('training_module_id', $module->id)
+            ->value('cycle_number') ?? 1);
+
+        $existing = Certificate::where('user_id', $user->id)
+            ->where('training_module_id', $module->id)
+            ->where('cycle_number', $cycleNumber)
+            ->first();
+
+        if ($existing) {
+            return redirect()->back()->with('status', 'Certificate already issued for this course cycle.');
+        }
+
+        app(CertificateService::class)->issue(
+            $user,
+            $module,
+            $request->user()->id,
+            filled($data['valid_until'] ?? null) ? Carbon::parse($data['valid_until']) : null,
+        );
+
+        return redirect()->back()->with('status', 'Certificate issued successfully.');
+    }
+
+    public function download(Request $request, Certificate $certificate)
+    {
+        abort_unless(
+            $certificate->user_id === $request->user()->id || $request->user()->can('issue certificates'),
+            403
+        );
+
+        if (! Storage::disk('public')->exists($certificate->file_path)) {
+            app(CertificateService::class)->generatePdf($certificate);
+        }
+
+        $filename = "Certificate-{$certificate->certificate_number}.pdf";
+
+        return Storage::disk('public')->download($certificate->file_path, $filename);
+    }
+
+    /**
+     * Show the PDF inline in a new browser tab instead of downloading it.
+     */
+    public function view(Request $request, Certificate $certificate)
+    {
+        abort_unless(
+            $certificate->user_id === $request->user()->id || $request->user()->can('issue certificates'),
+            403
+        );
+
+        if (! Storage::disk('public')->exists($certificate->file_path)) {
+            app(CertificateService::class)->generatePdf($certificate);
+        }
+
+        return response()->file(Storage::disk('public')->path($certificate->file_path), [
+            'Content-Type' => 'application/pdf',
+            'Content-Disposition' => 'inline; filename="Certificate-' . $certificate->certificate_number . '.pdf"',
+        ]);
+    }
+
+    /**
+     * Revoke a certificate: remove the PDF and the record.
+     */
+    public function destroy(Request $request, Certificate $certificate)
+    {
+        if (! $request->user()->hasRole('admin') && $certificate->issued_by !== $request->user()->id) {
+            abort(403);
+        }
+
+        if ($certificate->file_path && Storage::disk('public')->exists($certificate->file_path)) {
+            Storage::disk('public')->delete($certificate->file_path);
+        }
+
+        app(\App\Services\NotificationService::class)->certificateRevoked($certificate);
+        $certificate->delete();
+
+        return redirect()->back()->with('status', 'Certificate revoked successfully.');
+    }
+}
+
+
+===== CertificateVerificationController.php =====
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Certificate;
+
+/**
+ * Public certificate lookup — no login required.
+ *
+ * Someone holding a printed certificate (or its number) can confirm it is
+ * genuine, who it belongs to, and whether it is still valid. This is what
+ * makes the PDF evidence in an audit rather than a picture.
+ */
+class CertificateVerificationController extends Controller
+{
+    public function show(string $number)
+    {
+        $normalised = strtoupper(trim($number));
+
+        $certificate = Certificate::with(['user', 'module', 'issuer'])
+            ->where('certificate_number', $normalised)
+            ->first();
+
+        $status = 'not_found';
+
+        if ($certificate) {
+            $status = ($certificate->valid_until && $certificate->valid_until->isPast())
+                ? 'expired'
+                : 'valid';
+        }
+
+        return response()
+            ->view('certificates.verify', [
+                'certificate' => $certificate,
+                'status' => $status,
+                'number' => $normalised,
+            ])
+            // A verification page should not be indexed or cached.
+            ->header('X-Robots-Tag', 'noindex, nofollow');
+    }
+}
+
+
+===== DiscoverController.php =====
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\AssignedModule;
+use App\Models\Category;
+use App\Models\Department;
+use App\Models\EnrollmentRequest;
+use App\Models\TrainingModule;
+use App\Services\PrerequisiteService;
+use Illuminate\Http\Request;
+use Illuminate\Pagination\LengthAwarePaginator;
+
+/**
+ * Course catalogue for learners.
+ *
+ * Shows every published course the learner is *not* already in, so requesting
+ * enrolment never leads to a duplicate. Filters are server-side and survive
+ * pagination via appends().
+ */
+class DiscoverController extends Controller
+{
+    /** Rows per page in the catalogue. */
+    private const PER_PAGE = 8;
+
+    public function index(Request $request)
+    {
+        $user = $request->user();
+
+        if (! $user->hasRole('learner')) {
+            return redirect()->route('modules.index')
+                ->with('error', 'Discover is the learner catalogue. Use Modules to manage your courses.');
+        }
+
+        $prerequisites = app(PrerequisiteService::class);
+        $assignedIds = $user->assignedModules()->pluck('training_module_id');
+
+        // A pending request already exists — show it as "requested" rather than
+        // letting the learner submit the same request twice.
+        $pendingIds = EnrollmentRequest::where('user_id', $user->id)
+            ->where('status', 'pending')
+            ->pluck('training_module_id')
+            ->map(fn ($id) => (int) $id)
+            ->all();
+
+        $query = TrainingModule::with(['category', 'creator.department', 'prerequisites:id,title'])
+            ->withCount(['lessons', 'quizzes'])
+            ->where('status', 'published')
+            ->whereNotIn('id', $assignedIds);
+
+        if ($search = trim((string) $request->get('q'))) {
+            $query->where(function ($q) use ($search) {
+                $q->where('title', 'like', "%{$search}%")
+                    ->orWhere('description', 'like', "%{$search}%");
+            });
+        }
+
+        if ($categoryId = $request->get('category')) {
+            $query->where('category_id', $categoryId);
+        }
+
+        // Modules have no owning department of their own, so the filter uses the
+        // department of the instructor who created the course.
+        if ($departmentId = $request->get('department')) {
+            $query->where(function ($departmentQuery) use ($departmentId) {
+                $departmentQuery->where('department_id', $departmentId)
+                    ->orWhere(function ($fallback) use ($departmentId) {
+                        $fallback->whereNull('department_id')
+                            ->whereHas('creator', fn ($creator) => $creator->where('department_id', $departmentId));
+                    });
+            });
+        }
+
+        // The catalogue is small enough to annotate in one pass; doing it here
+        // keeps the tab counts honest across pages, not just the visible page.
+        $catalogue = $query->orderBy('title')->get();
+        $state = $prerequisites->stateFor($user, $catalogue);
+
+        $lockedIds = collect($state)
+            ->filter(fn (array $row) => $row['locked'])
+            ->keys()
+            ->map(fn ($id) => (int) $id)
+            ->all();
+
+        $tab = in_array($request->get('tab'), ['all', 'ready', 'requested', 'locked'], true)
+            ? $request->get('tab')
+            : 'all';
+
+        $rows = match ($tab) {
+            'requested' => $catalogue->whereIn('id', $pendingIds),
+            'ready' => $catalogue->whereNotIn('id', $lockedIds),
+            'locked' => $catalogue->whereIn('id', $lockedIds),
+            default => $catalogue,
+        };
+
+        $page = LengthAwarePaginator::resolveCurrentPage();
+        $modules = new LengthAwarePaginator(
+            $rows->forPage($page, self::PER_PAGE)->values(),
+            $rows->count(),
+            self::PER_PAGE,
+            $page,
+            ['path' => route('discover.index')]
+        );
+        $modules->appends($request->query());
+
+        // List is the default; the toggle in the corner flips to cards and the
+        // choice survives paging, tab and filter changes via the query string.
+        $view = $request->get('view') === 'grid' ? 'grid' : 'list';
+
+        return view('discover.index', [
+            'view' => $view,
+            'modules' => $modules,
+            'categories' => Category::orderBy('name')->get(),
+            'departments' => Department::orderBy('name')->get(),
+            'pendingIds' => $pendingIds,
+            'prerequisiteState' => $state,
+            'tab' => $tab,
+            'counts' => [
+                'all' => $catalogue->count(),
+                'ready' => $catalogue->count() - count($lockedIds),
+                'requested' => $catalogue->whereIn('id', $pendingIds)->count(),
+                'locked' => count($lockedIds),
+            ],
+        ]);
+    }
+
+    /**
+     * The course brochure: what it covers, what it needs first, and the request
+     * button. Learners who are already enrolled are sent to the course itself.
+     */
+    public function show(Request $request, TrainingModule $module)
+    {
+        $user = $request->user();
+
+        abort_unless($user->hasRole('learner'), 403);
+        abort_unless($module->status === 'published', 404);
+
+        $enrolled = AssignedModule::where('training_module_id', $module->id)
+            ->where('user_id', $user->id)
+            ->exists();
+
+        if ($enrolled) {
+            return redirect()->route('modules.show', $module);
+        }
+
+        $module->load([
+            'category',
+            'creator.department',
+            'prerequisites:id,title,description',
+            'lessons' => fn ($query) => $query->orderBy('order'),
+            'quizzes',
+        ]);
+
+        $prerequisites = app(PrerequisiteService::class);
+        $state = $prerequisites->stateFor($user, [$module])[$module->id];
+
+        $isPending = EnrollmentRequest::where('user_id', $user->id)
+            ->where('training_module_id', $module->id)
+            ->where('status', 'pending')
+            ->exists();
+
+        $related = TrainingModule::with('category')
+            ->withCount('lessons')
+            ->where('status', 'published')
+            ->where('id', '!=', $module->id)
+            ->when($module->category_id, fn ($query) => $query->where('category_id', $module->category_id))
+            ->take(3)
+            ->get();
+
+        return view('discover.show', [
+            'module' => $module,
+            'prerequisite' => $state,
+            'isPending' => $isPending,
+            'related' => $related,
+            'learnerCount' => AssignedModule::where('training_module_id', $module->id)->count(),
+            'minutes' => (int) $module->lessons->sum('estimated_minutes'),
+        ]);
+    }
+}

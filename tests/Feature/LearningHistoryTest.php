@@ -7,6 +7,7 @@ use App\Models\Category;
 use App\Models\EnrollmentRequest;
 use App\Models\ModuleCompletionApproval;
 use App\Models\ModuleProgress;
+use App\Models\MediaItem;
 use App\Models\TrainingModule;
 use App\Models\User;
 use Database\Seeders\RolePermissionSeeder;
@@ -83,6 +84,55 @@ class LearningHistoryTest extends TestCase
             ->assertSee('Manual Handling')
             // One lesson + one quiz done out of two lessons + one quiz.
             ->assertSee('2 of 3 tasks done');
+    }
+
+    public function test_dashboard_says_start_learning_until_the_learner_opens_the_course(): void
+    {
+        $module = $this->module('Newly assigned course');
+        AssignedModule::create([
+            'training_module_id' => $module->id,
+            'user_id' => $this->learner->id,
+            'assigned_by' => $this->instructor->id,
+            'status' => 'in_progress',
+        ]);
+        ModuleProgress::create([
+            'training_module_id' => $module->id,
+            'user_id' => $this->learner->id,
+            'percentage' => 0,
+        ]);
+
+        $this->actingAs($this->learner)->get(route('dashboard'))
+            ->assertOk()->assertSee('Start Learning')->assertDontSee('Continue Learning');
+
+        $this->get(route('modules.show', $module))->assertOk();
+        $this->get(route('dashboard'))
+            ->assertOk()->assertSee('Continue Learning');
+    }
+
+    public function test_uploaded_course_video_uses_the_current_host_and_port(): void
+    {
+        $module = $this->module('Course with a video');
+        AssignedModule::create([
+            'training_module_id' => $module->id,
+            'user_id' => $this->learner->id,
+            'assigned_by' => $this->instructor->id,
+            'status' => 'in_progress',
+        ]);
+        $video = $module->media()->create([
+            'kind' => MediaItem::KIND_VIDEO,
+            'file_path' => 'modules/videos/sample.mp4',
+            'original_name' => 'sample.mp4',
+            'mime_type' => 'video/mp4',
+            'size_bytes' => 1024,
+            'position' => 10,
+        ]);
+        $this->assertSame('/storage/modules/videos/sample.mp4', $video->url());
+
+        $this->actingAs($this->learner)
+            ->withServerVariables(['HTTP_HOST' => 'training.local:8099', 'SERVER_PORT' => 8099])
+            ->get(route('modules.show', $module))
+            ->assertOk()
+            ->assertSee('Playlist');
     }
 
     public function test_history_lists_pending_enrollment_requests(): void

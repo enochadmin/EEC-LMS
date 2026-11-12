@@ -171,6 +171,54 @@ class AssignmentWorkflowTest extends TestCase
         $this->actingAs($this->learner)->get(route('coursework.brief.download', $assignment))->assertOk();
     }
 
+    public function test_instructor_can_save_a_lesson_and_quiz_to_their_own_course(): void
+    {
+        $this->actingAs($this->instructor)->post(route('lessons.store'), [
+            'training_module_id' => $this->module->id,
+            'title' => 'Traffic analysis lesson',
+            'content' => 'Lesson content',
+            'order' => 1,
+        ])->assertRedirect(route('modules.show', $this->module));
+
+        $this->assertDatabaseHas('lessons', [
+            'training_module_id' => $this->module->id,
+            'title' => 'Traffic analysis lesson',
+        ]);
+
+        $this->actingAs($this->instructor)->post(route('quizzes.store'), [
+            'training_module_id' => $this->module->id,
+            'title' => 'Traffic analysis quiz',
+            'passing_score' => 70,
+        ])->assertSessionHasNoErrors();
+
+        $this->assertDatabaseHas('quizzes', [
+            'training_module_id' => $this->module->id,
+            'title' => 'Traffic analysis quiz',
+        ]);
+    }
+
+    public function test_assignment_creation_explains_when_course_assignment_settings_are_disabled(): void
+    {
+        $module = TrainingModule::create([
+            'title' => 'Course without coursework settings',
+            'category_id' => $this->category->id,
+            'created_by' => $this->instructor->id,
+            'status' => 'draft',
+            'assignment_submission_required' => false,
+            'peer_feedback_required' => false,
+        ]);
+
+        $this->actingAs($this->instructor)->get(route('coursework.index', $module))
+            ->assertOk()->assertSee('Assignment settings are off for this course');
+
+        $this->post(route('coursework.store', $module), [
+            'title' => 'Not enabled yet',
+            'due_at' => now()->addDays(3)->format('Y-m-d\\TH:i'),
+        ])->assertRedirect()->assertSessionHas('error');
+
+        $this->assertDatabaseMissing('course_assignments', ['training_module_id' => $module->id]);
+    }
+
     public function test_required_course_assignments_must_pass_before_completion_request(): void
     {
         $assignment = CourseAssignment::create([

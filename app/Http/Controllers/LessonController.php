@@ -8,6 +8,7 @@ use App\Models\MediaItem;
 use App\Models\TrainingModule;
 use Illuminate\Http\Request;
 use App\Services\MediaService;
+use App\Support\ModuleAccess;
 use Illuminate\Support\Facades\Storage;
 
 class LessonController extends Controller
@@ -19,21 +20,60 @@ class LessonController extends Controller
 
     public function index(Request $request)
     {
-        $query = Lesson::with(['module'])->latest();
-        
-        if ($search = $request->get('search')) {
-            $query->where(function($q) use ($search) {
-                $q->where('title', 'like', "%{$search}%")
-                  ->orWhere('content', 'like', "%{$search}%")
-                  ->orWhereHas('module', function($mq) use ($search) {
-                      $mq->where('title', 'like', "%{$search}%");
-                  });
-            });
-        }
-        
-        $lessons = $query->paginate(15)->appends(['search' => $search]);
+        $user = $request->user();
+        $search = trim((string) $request->get('search'));
 
-        return view('lessons.index', compact('lessons'));
+        // Instructors only see lessons in courses they manage; admins see the lot.
+        $moduleIds = $user->hasRole('admin')
+            ? null
+            : app(\App\Services\InstructorInsightsService::class)->managedModuleIds($user);
+
+        $query = Lesson::query()
+            ->with(['module.category', 'module.creator', 'module.advisors', 'creator'])
+            ->withCount('quizzes')
+            ->when($moduleIds !== null, fn ($scoped) => $scoped->whereIn('training_module_id', $moduleIds))
+            ->when($search !== '', function ($query) use ($search) {
+                $query->where(function ($matching) use ($search) {
+                    $matching->where('title', 'like', "%{$search}%")
+                        ->orWhere('content', 'like', "%{$search}%")
+                        ->orWhereHas('module', fn ($module) => $module->where('title', 'like', "%{$search}%"));
+                });
+            })
+            ->orderBy('training_module_id')
+            ->orderBy('order');
+
+        $lessons = $query->get();
+
+        // Group by course so the page reads as a syllabus, not a flat dump.
+        $courses = $lessons
+            ->groupBy('training_module_id')
+            ->map(function ($rows) use ($user) {
+                $module = $rows->first()->module;
+
+                return [
+                    'module' => $module,
+                    'lessons' => $rows,
+                    'minutes' => (int) $rows->sum('estimated_minutes'),
+                    'quizzes' => (int) $rows->sum('quizzes_count'),
+                    'editable' => $rows->filter(fn (Lesson $lesson) => $lesson->canBeEditedBy($user))->count(),
+                ];
+            })
+            ->sortBy(fn ($course) => $course['module']->title)
+            ->values();
+
+        $editableCount = $lessons->filter(fn (Lesson $lesson) => $lesson->canBeEditedBy($user))->count();
+
+        return view('lessons.index', [
+            'courses' => $courses,
+            'search' => $search,
+            'stats' => [
+                'courses' => $courses->count(),
+                'lessons' => $lessons->count(),
+                'minutes' => (int) $lessons->sum('estimated_minutes'),
+                'quizzes' => (int) $lessons->sum('quizzes_count'),
+                'editable' => $editableCount,
+            ],
+        ]);
     }
 
     public function show(TrainingModule $module, Lesson $lesson)
@@ -56,6 +96,9 @@ class LessonController extends Controller
             if ($module->course_type === 'sequential' && ! $this->lessonIsUnlocked($module, $lesson, $user->id)) {
                 return redirect()->route('modules.show', $module)->with('error', 'Complete and receive approval for the previous lesson first.');
             }
+
+            session()->put("module_started_{$module->id}", true);
+            \App\Models\LessonTimeSession::startOrResume($user->id, $module->id, $lesson->id);
         }
 
         $completion = LessonCompletion::where('user_id', $user->id)
@@ -76,6 +119,11 @@ class LessonController extends Controller
                 'isCompletionRequest' => true,
             ]);
         }
+
+        $lesson->load([
+            'quizzes.questions',
+            'quizzes.attempts' => fn ($q) => $q->where('user_id', $user->id)->orderByDesc('submitted_at'),
+        ]);
 
         return view('lessons.show', compact('module', 'lesson', 'completion'));
     }
@@ -132,21 +180,25 @@ class LessonController extends Controller
         $isNewSubmission = ! $completion->exists || $completion->status === 'rejected';
 
         if ($isNewSubmission) {
+            $session = \App\Models\LessonTimeSession::finalizeOnSubmit(
+                $user,
+                $lesson,
+                (int) request()->input('client_active_seconds', 0)
+            );
+
             $completion->status = 'pending';
+            $completion->first_opened_at = $session->opened_at;
+            $completion->submitted_at = $session->submitted_at;
+            $completion->elapsed_seconds = $session->elapsed_seconds;
+            $completion->active_seconds = $session->active_seconds;
+            $completion->rush_flag = $session->rush_flag;
+            $completion->rush_reason = $session->rush_reason;
             $completion->rejection_reason = null;
             $completion->reviewed_by = null;
             $completion->reviewed_at = null;
             $completion->save();
 
-            $reviewer = app(\App\Services\WorkflowNotificationService::class)->primaryCourseReviewer($assignment);
-
-            if ($reviewer) {
-                app(\App\Services\WorkflowNotificationService::class)->send($reviewer, new \App\Notifications\WorkflowNotification(
-                    type: 'lesson_submitted',
-                    message: "{$user->name} submitted the lesson '{$lesson->title}' for review.",
-                    url: route('lesson-approvals.index'),
-                ));
-            }
+            app(\App\Services\NotificationService::class)->lessonSubmitted($completion);
         }
 
         $progress = app(\App\Services\ProgressService::class)->recalculate($user->id, $module->id);
@@ -181,11 +233,24 @@ class LessonController extends Controller
 
     public function create(Request $request)
     {
-        $modules = TrainingModule::orderBy('title')->pluck('title', 'id');
+        $user = $request->user();
+
+        // Authors and advisors may add lessons; a course you only enrolled
+        // learners into is not yours to write content for.
+        $modules = TrainingModule::query()
+            ->when(! $user->hasRole('admin'), function ($query) use ($user) {
+                $query->where('created_by', $user->id)
+                    ->orWhereHas('advisors', fn ($advisor) => $advisor->whereKey($user->id));
+            })
+            ->orderBy('title')->pluck('title', 'id');
+        $selectedModule = $request->integer('module_id');
+        if ($selectedModule) {
+            $this->authorizeModuleManagement(TrainingModule::findOrFail($selectedModule));
+        }
 
         return view('lessons.create', [
             'modules' => $modules,
-            'selectedModule' => $request->integer('module_id'),
+            'selectedModule' => $selectedModule,
         ]);
     }
 
@@ -199,7 +264,7 @@ class LessonController extends Controller
             'pdf_files' => ['nullable', 'array', 'max:20'],
             'pdf_files.*' => ['file', 'mimes:pdf', 'max:10240'], // 10MB each
             'video_files' => ['nullable', 'array', 'max:10'],
-            'video_files.*' => ['file', 'mimes:mp4,avi,mov,wmv,webm', 'max:30720'], // 30MB each — under upload_max_filesize (40M)
+            'video_files.*' => ['file', 'mimes:mp4,webm', 'max:30720'], // Browser-playable MP4/WebM, 30MB each
             'youtube_link' => ['nullable', 'url', 'max:255'],
             'youtube_links' => ['nullable', 'array'],
             'youtube_links.*' => ['nullable', 'url', 'max:255'],
@@ -207,6 +272,8 @@ class LessonController extends Controller
             'order' => ['nullable', 'integer', 'min:0'],
             'estimated_minutes' => ['nullable', 'integer', 'min:1'],
         ]);
+        $module = TrainingModule::findOrFail($data['training_module_id']);
+        $this->authorizeModuleManagement($module);
 
         // Handle YouTube links (single and multiple)
         $links = [];
@@ -224,6 +291,8 @@ class LessonController extends Controller
         // Uploads live in media_items, never on the lesson row.
         unset($data['pdf_files'], $data['video_files']);
 
+        $data['created_by'] = $request->user()->id;
+
         $lesson = Lesson::create($data);
 
         $this->storeUploads($lesson, $request);
@@ -238,6 +307,7 @@ class LessonController extends Controller
 
     public function edit(Lesson $lesson)
     {
+        abort_unless($lesson->canBeEditedBy(request()->user()), 403, 'Only the lesson author, the course advisor or an administrator can change this lesson.');
         $modules = TrainingModule::orderBy('title')->pluck('title', 'id');
 
         return view('lessons.edit', compact('lesson', 'modules'));
@@ -245,6 +315,7 @@ class LessonController extends Controller
 
     public function update(Request $request, Lesson $lesson)
     {
+        abort_unless($lesson->canBeEditedBy(request()->user()), 403, 'Only the lesson author, the course advisor or an administrator can change this lesson.');
         $data = $request->validate([
             'training_module_id' => ['required', 'exists:training_modules,id'],
             'title' => ['required', 'string', 'max:255'],
@@ -252,7 +323,7 @@ class LessonController extends Controller
             'pdf_files' => ['nullable', 'array', 'max:20'],
             'pdf_files.*' => ['file', 'mimes:pdf', 'max:10240'],
             'video_files' => ['nullable', 'array', 'max:10'],
-            'video_files.*' => ['file', 'mimes:mp4,avi,mov,wmv,webm', 'max:30720'],
+            'video_files.*' => ['file', 'mimes:mp4,webm', 'max:30720'],
             'youtube_link' => ['nullable', 'url', 'max:255'],
             'youtube_links' => ['nullable', 'array'],
             'youtube_links.*' => ['nullable', 'url', 'max:255'],
@@ -264,6 +335,7 @@ class LessonController extends Controller
             'media_titles' => ['nullable', 'array'],
             'media_titles.*' => ['nullable', 'string', 'max:255'],
         ]);
+        $this->authorizeModuleManagement(TrainingModule::findOrFail($data['training_module_id']));
 
         // Handle YouTube links (single and multiple)
         $links = [];
@@ -312,6 +384,7 @@ class LessonController extends Controller
     public function destroy(Lesson $lesson)
     {
         $module = $lesson->module;
+        abort_unless($lesson->canBeEditedBy(request()->user()), 403, 'Only the lesson author, the course advisor or an administrator can change this lesson.');
 
         // Delete associated files
         if ($lesson->video_path && Storage::disk('public')->exists($lesson->video_path)) {
@@ -351,5 +424,18 @@ class LessonController extends Controller
         }
 
         return false;
+    }
+
+    private function authorizeModuleManagement(TrainingModule $module): void
+    {
+        $user = request()->user();
+
+        if (ModuleAccess::canManage($user, $module)) {
+            return;
+        }
+
+        // A manager can appoint an advisor to a course; the advisor may then
+        // write and edit that course's lessons without owning the course.
+        abort_unless($module->advisors()->whereKey($user->id)->exists(), 403);
     }
 }

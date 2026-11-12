@@ -1,0 +1,2418 @@
+﻿
+===== 0001_01_01_000000_create_users_table.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    /**
+     * Run the migrations.
+     */
+    public function up(): void
+    {
+        Schema::create('users', function (Blueprint $table) {
+            $table->id();
+            $table->string('name');
+            $table->string('email')->unique();
+            $table->timestamp('email_verified_at')->nullable();
+            $table->string('password');
+            $table->rememberToken();
+            $table->timestamps();
+        });
+
+        Schema::create('password_reset_tokens', function (Blueprint $table) {
+            $table->string('email')->primary();
+            $table->string('token');
+            $table->timestamp('created_at')->nullable();
+        });
+
+        Schema::create('sessions', function (Blueprint $table) {
+            $table->string('id')->primary();
+            $table->foreignId('user_id')->nullable()->index();
+            $table->string('ip_address', 45)->nullable();
+            $table->text('user_agent')->nullable();
+            $table->longText('payload');
+            $table->integer('last_activity')->index();
+        });
+    }
+
+    /**
+     * Reverse the migrations.
+     */
+    public function down(): void
+    {
+        Schema::dropIfExists('users');
+        Schema::dropIfExists('password_reset_tokens');
+        Schema::dropIfExists('sessions');
+    }
+};
+
+
+===== 0001_01_01_000001_create_cache_table.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    /**
+     * Run the migrations.
+     */
+    public function up(): void
+    {
+        Schema::create('cache', function (Blueprint $table) {
+            $table->string('key')->primary();
+            $table->mediumText('value');
+            $table->integer('expiration');
+        });
+
+        Schema::create('cache_locks', function (Blueprint $table) {
+            $table->string('key')->primary();
+            $table->string('owner');
+            $table->integer('expiration');
+        });
+    }
+
+    /**
+     * Reverse the migrations.
+     */
+    public function down(): void
+    {
+        Schema::dropIfExists('cache');
+        Schema::dropIfExists('cache_locks');
+    }
+};
+
+
+===== 0001_01_01_000002_create_jobs_table.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    /**
+     * Run the migrations.
+     */
+    public function up(): void
+    {
+        Schema::create('jobs', function (Blueprint $table) {
+            $table->id();
+            $table->string('queue')->index();
+            $table->longText('payload');
+            $table->unsignedTinyInteger('attempts');
+            $table->unsignedInteger('reserved_at')->nullable();
+            $table->unsignedInteger('available_at');
+            $table->unsignedInteger('created_at');
+        });
+
+        Schema::create('job_batches', function (Blueprint $table) {
+            $table->string('id')->primary();
+            $table->string('name');
+            $table->integer('total_jobs');
+            $table->integer('pending_jobs');
+            $table->integer('failed_jobs');
+            $table->longText('failed_job_ids');
+            $table->mediumText('options')->nullable();
+            $table->integer('cancelled_at')->nullable();
+            $table->integer('created_at');
+            $table->integer('finished_at')->nullable();
+        });
+
+        Schema::create('failed_jobs', function (Blueprint $table) {
+            $table->id();
+            $table->string('uuid')->unique();
+            $table->text('connection');
+            $table->text('queue');
+            $table->longText('payload');
+            $table->longText('exception');
+            $table->timestamp('failed_at')->useCurrent();
+        });
+    }
+
+    /**
+     * Reverse the migrations.
+     */
+    public function down(): void
+    {
+        Schema::dropIfExists('jobs');
+        Schema::dropIfExists('job_batches');
+        Schema::dropIfExists('failed_jobs');
+    }
+};
+
+
+===== 2025_11_21_135535_create_permission_tables.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    /**
+     * Run the migrations.
+     */
+    public function up(): void
+    {
+        $teams = config('permission.teams');
+        $tableNames = config('permission.table_names');
+        $columnNames = config('permission.column_names');
+        $pivotRole = $columnNames['role_pivot_key'] ?? 'role_id';
+        $pivotPermission = $columnNames['permission_pivot_key'] ?? 'permission_id';
+
+        throw_if(empty($tableNames), Exception::class, 'Error: config/permission.php not loaded. Run [php artisan config:clear] and try again.');
+        throw_if($teams && empty($columnNames['team_foreign_key'] ?? null), Exception::class, 'Error: team_foreign_key on config/permission.php not loaded. Run [php artisan config:clear] and try again.');
+
+        Schema::create($tableNames['permissions'], static function (Blueprint $table) {
+            // $table->engine('InnoDB');
+            $table->bigIncrements('id'); // permission id
+            $table->string('name');       // For MyISAM use string('name', 225); // (or 166 for InnoDB with Redundant/Compact row format)
+            $table->string('guard_name'); // For MyISAM use string('guard_name', 25);
+            $table->timestamps();
+
+            $table->unique(['name', 'guard_name']);
+        });
+
+        Schema::create($tableNames['roles'], static function (Blueprint $table) use ($teams, $columnNames) {
+            // $table->engine('InnoDB');
+            $table->bigIncrements('id'); // role id
+            if ($teams || config('permission.testing')) { // permission.testing is a fix for sqlite testing
+                $table->unsignedBigInteger($columnNames['team_foreign_key'])->nullable();
+                $table->index($columnNames['team_foreign_key'], 'roles_team_foreign_key_index');
+            }
+            $table->string('name');       // For MyISAM use string('name', 225); // (or 166 for InnoDB with Redundant/Compact row format)
+            $table->string('guard_name'); // For MyISAM use string('guard_name', 25);
+            $table->timestamps();
+            if ($teams || config('permission.testing')) {
+                $table->unique([$columnNames['team_foreign_key'], 'name', 'guard_name']);
+            } else {
+                $table->unique(['name', 'guard_name']);
+            }
+        });
+
+        Schema::create($tableNames['model_has_permissions'], static function (Blueprint $table) use ($tableNames, $columnNames, $pivotPermission, $teams) {
+            $table->unsignedBigInteger($pivotPermission);
+
+            $table->string('model_type');
+            $table->unsignedBigInteger($columnNames['model_morph_key']);
+            $table->index([$columnNames['model_morph_key'], 'model_type'], 'model_has_permissions_model_id_model_type_index');
+
+            $table->foreign($pivotPermission)
+                ->references('id') // permission id
+                ->on($tableNames['permissions'])
+                ->onDelete('cascade');
+            if ($teams) {
+                $table->unsignedBigInteger($columnNames['team_foreign_key']);
+                $table->index($columnNames['team_foreign_key'], 'model_has_permissions_team_foreign_key_index');
+
+                $table->primary([$columnNames['team_foreign_key'], $pivotPermission, $columnNames['model_morph_key'], 'model_type'],
+                    'model_has_permissions_permission_model_type_primary');
+            } else {
+                $table->primary([$pivotPermission, $columnNames['model_morph_key'], 'model_type'],
+                    'model_has_permissions_permission_model_type_primary');
+            }
+
+        });
+
+        Schema::create($tableNames['model_has_roles'], static function (Blueprint $table) use ($tableNames, $columnNames, $pivotRole, $teams) {
+            $table->unsignedBigInteger($pivotRole);
+
+            $table->string('model_type');
+            $table->unsignedBigInteger($columnNames['model_morph_key']);
+            $table->index([$columnNames['model_morph_key'], 'model_type'], 'model_has_roles_model_id_model_type_index');
+
+            $table->foreign($pivotRole)
+                ->references('id') // role id
+                ->on($tableNames['roles'])
+                ->onDelete('cascade');
+            if ($teams) {
+                $table->unsignedBigInteger($columnNames['team_foreign_key']);
+                $table->index($columnNames['team_foreign_key'], 'model_has_roles_team_foreign_key_index');
+
+                $table->primary([$columnNames['team_foreign_key'], $pivotRole, $columnNames['model_morph_key'], 'model_type'],
+                    'model_has_roles_role_model_type_primary');
+            } else {
+                $table->primary([$pivotRole, $columnNames['model_morph_key'], 'model_type'],
+                    'model_has_roles_role_model_type_primary');
+            }
+        });
+
+        Schema::create($tableNames['role_has_permissions'], static function (Blueprint $table) use ($tableNames, $pivotRole, $pivotPermission) {
+            $table->unsignedBigInteger($pivotPermission);
+            $table->unsignedBigInteger($pivotRole);
+
+            $table->foreign($pivotPermission)
+                ->references('id') // permission id
+                ->on($tableNames['permissions'])
+                ->onDelete('cascade');
+
+            $table->foreign($pivotRole)
+                ->references('id') // role id
+                ->on($tableNames['roles'])
+                ->onDelete('cascade');
+
+            $table->primary([$pivotPermission, $pivotRole], 'role_has_permissions_permission_id_role_id_primary');
+        });
+
+        app('cache')
+            ->store(config('permission.cache.store') != 'default' ? config('permission.cache.store') : null)
+            ->forget(config('permission.cache.key'));
+    }
+
+    /**
+     * Reverse the migrations.
+     */
+    public function down(): void
+    {
+        $tableNames = config('permission.table_names');
+
+        throw_if(empty($tableNames), Exception::class, 'Error: config/permission.php not found and defaults could not be merged. Please publish the package configuration before proceeding, or drop the tables manually.');
+
+        Schema::drop($tableNames['role_has_permissions']);
+        Schema::drop($tableNames['model_has_roles']);
+        Schema::drop($tableNames['model_has_permissions']);
+        Schema::drop($tableNames['roles']);
+        Schema::drop($tableNames['permissions']);
+    }
+};
+
+
+===== 2025_11_21_135716_create_categories_table.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    /**
+     * Run the migrations.
+     */
+    public function up(): void
+    {
+        Schema::create('categories', function(Blueprint $table){
+            $table->id();
+            $table->string('name')->unique();
+            $table->text('description')->nullable();
+            $table->timestamps();
+        });
+    }
+
+    /**
+     * Reverse the migrations.
+     */
+    public function down(): void
+    {
+        Schema::dropIfExists('categories');
+    }
+};
+
+
+===== 2025_11_21_135755_create_training_modules_table.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    /**
+     * Run the migrations.
+     */
+    public function up(): void
+    {
+        Schema::create('training_modules', function(Blueprint $table){
+            $table->id();
+            $table->string('title');
+            $table->foreignId('category_id')->constrained()->cascadeOnDelete();
+            $table->text('description')->nullable();
+            $table->integer('duration_minutes')->nullable();
+            $table->foreignId('created_by')->constrained('users')->cascadeOnDelete();
+            $table->enum('status',['draft','published','archived'])->default('draft');
+            $table->timestamps();
+        });
+    }
+
+    /**
+     * Reverse the migrations.
+     */
+    public function down(): void
+    {
+        Schema::dropIfExists('training_modules');
+    }
+};
+
+
+===== 2025_11_21_135816_create_lessons_table.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    /**
+     * Run the migrations.
+     */
+    public function up(): void
+    {
+        Schema::create('lessons', function(Blueprint $table){
+            $table->id();
+            $table->foreignId('training_module_id')->constrained()->cascadeOnDelete();
+            $table->string('title');
+            $table->text('content')->nullable(); // HTML/text
+            $table->string('video_path')->nullable();
+            $table->string('attachment_path')->nullable();
+            $table->integer('order')->default(0);
+            $table->integer('estimated_minutes')->nullable();
+            $table->timestamps();
+        });
+    }
+
+    /**
+     * Reverse the migrations.
+     */
+    public function down(): void
+    {
+        Schema::dropIfExists('lessons');
+    }
+};
+
+
+===== 2025_11_21_135855_create_assigned_modules_table.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    /**
+     * Run the migrations.
+     */
+    public function up(): void
+    {
+        Schema::create('assigned_modules', function(Blueprint $table){
+            $table->id();
+            $table->foreignId('training_module_id')->constrained()->cascadeOnDelete();
+            $table->foreignId('user_id')->constrained()->cascadeOnDelete(); // assignee
+            $table->foreignId('assigned_by')->constrained('users')->cascadeOnDelete();
+            $table->date('due_date')->nullable();
+            $table->enum('status',['assigned','in_progress','completed','overdue'])->default('assigned');
+            
+            $table->timestamps();
+        });
+    }
+
+    /**
+     * Reverse the migrations.
+     */
+    public function down(): void
+    {
+        Schema::dropIfExists('assigned_modules');
+    }
+};
+
+
+===== 2025_11_21_135926_create_module_progress_table.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    /**
+     * Run the migrations.
+     */
+    public function up(): void
+    {
+        Schema::create('module_progress', function(Blueprint $table){
+            $table->id();
+            $table->foreignId('training_module_id')->constrained()->cascadeOnDelete();
+            $table->foreignId('user_id')->constrained()->cascadeOnDelete();
+            $table->integer('completed_lessons')->default(0);
+            $table->integer('total_lessons')->default(0);
+            $table->decimal('percentage',5,2)->default(0.00);
+            $table->timestamp('last_accessed_at')->nullable();
+            $table->timestamps();
+            $table->unique(['training_module_id','user_id']);
+        });
+    }
+
+    /**
+     * Reverse the migrations.
+     */
+    public function down(): void
+    {
+        Schema::dropIfExists('module_progress');
+    }
+};
+
+
+===== 2025_11_21_135958_create_quizzes_questions_answers_tables.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    /**
+     * Run the migrations.
+     */
+    public function up(): void
+    {
+        Schema::create('quizzes', function(Blueprint $t){
+            $t->id();
+            $t->foreignId('training_module_id')->constrained()->cascadeOnDelete();
+            $t->string('title')->nullable();
+            $t->integer('passing_score')->default(70);
+            $t->timestamps();
+          });
+
+          Schema::create('questions', function(Blueprint $t){
+            $t->id();
+            $t->foreignId('quiz_id')->constrained()->cascadeOnDelete();
+            $t->text('question');
+            $t->integer('points')->default(1);
+            $t->timestamps();
+          });
+
+          Schema::create('question_options', function(Blueprint $t){
+            $t->id();
+            $t->foreignId('question_id')->constrained()->cascadeOnDelete();
+            $t->string('option_text');
+            $t->boolean('is_correct')->default(false);
+            $t->timestamps();
+          });
+
+          Schema::create('user_answers', function(Blueprint $t){
+            $t->id();
+            $t->foreignId('user_id')->constrained()->cascadeOnDelete();
+            $t->foreignId('question_id')->constrained()->cascadeOnDelete();
+            $t->foreignId('selected_option_id')->nullable()->constrained('question_options')->nullOnDelete();
+            $t->timestamps();
+          });
+    }
+
+    /**
+     * Reverse the migrations.
+     */
+    public function down(): void
+    {
+        Schema::dropIfExists('quizzes_questions_answers_tables');
+    }
+};
+
+
+===== 2025_11_21_140110_create_certificates_table.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    /**
+     * Run the migrations.
+     */
+    public function up(): void
+    {
+        Schema::create('certificates', function(Blueprint $t){
+            $t->id();
+            $t->foreignId('user_id')->constrained()->cascadeOnDelete();
+            $t->foreignId('training_module_id')->constrained()->cascadeOnDelete();
+            $t->string('certificate_number')->unique();
+            $t->string('file_path'); // pdf path
+            $t->date('issued_at');
+            $t->date('valid_until')->nullable();
+            $t->timestamps();
+          });
+    }
+
+    /**
+     * Reverse the migrations.
+     */
+    public function down(): void
+    {
+        Schema::dropIfExists('certificates');
+    }
+};
+
+
+===== 2025_11_21_140134_create_knowledge_files_table.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    /**
+     * Run the migrations.
+     */
+    public function up(): void
+    {
+        Schema::create('knowledge_files', function(Blueprint $t){
+            $t->id();
+            $t->string('title');
+            $t->text('description')->nullable();
+            $t->string('file_path');
+            $t->foreignId('uploaded_by')->constrained('users')->cascadeOnDelete();
+            $t->timestamps();
+          });
+    }
+
+    /**
+     * Reverse the migrations.
+     */
+    public function down(): void
+    {
+        Schema::dropIfExists('knowledge_files');
+    }
+};
+
+
+===== 2025_11_22_203547_add_file_attachments_to_training_modules_table.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    /**
+     * Run the migrations.
+     */
+    public function up(): void
+    {
+        Schema::table('training_modules', function (Blueprint $table) {
+            $table->string('pdf_file_path')->nullable()->after('description');
+            $table->string('video_file_path')->nullable()->after('pdf_file_path');
+            $table->string('youtube_link')->nullable()->after('video_file_path');
+        });
+    }
+
+    /**
+     * Reverse the migrations.
+     */
+    public function down(): void
+    {
+        Schema::table('training_modules', function (Blueprint $table) {
+            $table->dropColumn(['pdf_file_path', 'video_file_path', 'youtube_link']);
+        });
+    }
+};
+
+
+===== 2025_11_22_203606_add_media_fields_to_lessons_table.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    /**
+     * Run the migrations.
+     */
+    public function up(): void
+    {
+        Schema::table('lessons', function (Blueprint $table) {
+            $table->string('pdf_file_path')->nullable()->after('attachment_path');
+            $table->string('youtube_link')->nullable()->after('pdf_file_path');
+            // video_path already exists, we'll use it for MP4 files
+        });
+    }
+
+    /**
+     * Reverse the migrations.
+     */
+    public function down(): void
+    {
+        Schema::table('lessons', function (Blueprint $table) {
+            $table->dropColumn(['pdf_file_path', 'youtube_link']);
+        });
+    }
+};
+
+
+===== 2025_11_22_205717_create_user_has_role_table.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    /**
+     * Run the migrations.
+     */
+    public function up(): void
+    {
+        Schema::create('user_has_role', function (Blueprint $table) {
+            $table->id();
+            $table->foreignId('user_id')->constrained('users')->onDelete('cascade');
+            $table->foreignId('role_id')->constrained('roles')->onDelete('cascade');
+            $table->timestamps();
+
+            // Ensure a user can only have a role once
+            $table->unique(['user_id', 'role_id'], 'user_role_unique');
+            
+            // Add indexes for better query performance
+            $table->index('user_id');
+            $table->index('role_id');
+        });
+    }
+
+    /**
+     * Reverse the migrations.
+     */
+    public function down(): void
+    {
+        Schema::dropIfExists('user_has_role');
+    }
+};
+
+
+===== 2025_11_26_000000_create_departments_table.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up()
+    {
+        Schema::create('departments', function (Blueprint $table) {
+            $table->id();
+            $table->string('name')->unique();
+            $table->timestamps();
+        });
+    }
+
+    public function down()
+    {
+        Schema::dropIfExists('departments');
+    }
+};
+
+
+===== 2025_11_26_000001_add_department_id_to_users_table.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up()
+    {
+        Schema::table('users', function (Blueprint $table) {
+            $table->foreignId('department_id')->nullable()->constrained('departments')->nullOnDelete();
+        });
+    }
+
+    public function down()
+    {
+        Schema::table('users', function (Blueprint $table) {
+            $table->dropConstrainedForeignId('department_id');
+        });
+    }
+};
+
+
+===== 2025_11_27_000000_create_lesson_completions_table.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up()
+    {
+        Schema::create('lesson_completions', function (Blueprint $table) {
+            $table->id();
+            $table->foreignId('user_id')->constrained()->onDelete('cascade');
+            $table->foreignId('training_module_id')->constrained('training_modules')->onDelete('cascade');
+            $table->foreignId('lesson_id')->constrained('lessons')->onDelete('cascade');
+            $table->timestamps();
+            $table->unique(['user_id', 'lesson_id']);
+        });
+    }
+
+    public function down()
+    {
+        Schema::dropIfExists('lesson_completions');
+    }
+};
+
+
+===== 2025_11_27_000001_update_users_table_add_employee_and_names.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    /**
+     * Run the migrations.
+     */
+    public function up(): void
+    {
+        Schema::table('users', function (Blueprint $table) {
+            if (!Schema::hasColumn('users', 'employee_id')) {
+                $table->string('employee_id')->nullable()->after('id');
+            }
+            if (!Schema::hasColumn('users', 'first_name')) {
+                $table->string('first_name')->nullable()->after('employee_id');
+            }
+            if (!Schema::hasColumn('users', 'last_name')) {
+                $table->string('last_name')->nullable()->after('first_name');
+            }
+
+            // Keep `name` for compatibility. Do not attempt to alter existing password column type here
+            // (changing existing columns may require the doctrine/dbal package). Make password nullable can be done manually if needed.
+        });
+    }
+
+    /**
+     * Reverse the migrations.
+     */
+    public function down(): void
+    {
+        Schema::table('users', function (Blueprint $table) {
+            if (Schema::hasColumn('users', 'employee_id')) {
+                $table->dropColumn('employee_id');
+            }
+            if (Schema::hasColumn('users', 'first_name')) {
+                $table->dropColumn('first_name');
+            }
+            if (Schema::hasColumn('users', 'last_name')) {
+                $table->dropColumn('last_name');
+            }
+
+            // Can't reliably revert password nullable change in all environments; leave as-is.
+        });
+    }
+};
+
+
+===== 2025_11_27_000002_make_password_nullable_on_users.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    /**
+     * Run the migrations.
+     */
+    public function up(): void
+    {
+        if ($this->isMySql()) {
+            // Using raw SQL for MySQL to avoid requiring doctrine/dbal
+            DB::statement("ALTER TABLE `users` MODIFY `password` VARCHAR(255) NULL;");
+
+            return;
+        }
+
+        // The MySQL syntax does not exist on SQLite, which the test suite
+        // uses — let the schema builder rebuild the column instead.
+        Schema::table('users', function (Blueprint $table) {
+            $table->string('password')->nullable()->change();
+        });
+    }
+
+    /**
+     * Reverse the migrations.
+     */
+    public function down(): void
+    {
+        if ($this->isMySql()) {
+            // Make password NOT NULL again, setting empty string as default to avoid errors when nulls exist.
+            DB::statement("ALTER TABLE `users` MODIFY `password` VARCHAR(255) NOT NULL DEFAULT '';");
+
+            return;
+        }
+
+        Schema::table('users', function (Blueprint $table) {
+            $table->string('password')->nullable(false)->change();
+        });
+    }
+
+    private function isMySql(): bool
+    {
+        return in_array(DB::getDriverName(), ['mysql', 'mariadb'], true);
+    }
+};
+
+
+===== 2025_11_27_010000_add_text_and_grading_to_user_answers.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up()
+    {
+        Schema::table('user_answers', function (Blueprint $table) {
+            if (!Schema::hasColumn('user_answers', 'text_answer')) {
+                $table->text('text_answer')->nullable()->after('selected_option_id');
+            }
+            if (!Schema::hasColumn('user_answers', 'points_awarded')) {
+                $table->integer('points_awarded')->nullable()->after('text_answer');
+            }
+            if (!Schema::hasColumn('user_answers', 'is_graded')) {
+                $table->boolean('is_graded')->default(false)->after('points_awarded');
+            }
+        });
+    }
+
+    public function down()
+    {
+        Schema::table('user_answers', function (Blueprint $table) {
+            if (Schema::hasColumn('user_answers', 'is_graded')) {
+                $table->dropColumn('is_graded');
+            }
+            if (Schema::hasColumn('user_answers', 'points_awarded')) {
+                $table->dropColumn('points_awarded');
+            }
+            if (Schema::hasColumn('user_answers', 'text_answer')) {
+                $table->dropColumn('text_answer');
+            }
+        });
+    }
+};
+
+
+===== 2025_11_28_120718_create_retake_requests_table.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::create('retake_requests', function (Blueprint $table) {
+            $table->id();
+            $table->foreignId('user_id')->constrained()->onDelete('cascade');
+            $table->morphs('requestable'); // quiz_id, lesson_id, etc.
+            $table->text('reason')->nullable();
+            $table->enum('status', ['pending', 'approved', 'rejected'])->default('pending');
+            $table->foreignId('approved_by')->nullable()->constrained('users')->onDelete('set null');
+            $table->timestamp('approved_at')->nullable();
+            $table->timestamps();
+            
+            // One pending request per user per item
+            $table->unique(['user_id', 'requestable_type', 'requestable_id', 'status'], 'unique_pending_request');
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('retake_requests');
+    }
+};
+
+
+===== 2025_11_29_070138_add_status_to_lesson_completions_table.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::table('lesson_completions', function (Blueprint $table) {
+            $table->enum('status', ['pending', 'approved'])->default('approved')->after('lesson_id');
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::table('lesson_completions', function (Blueprint $table) {
+            $table->dropColumn('status');
+        });
+    }
+};
+
+
+===== 2025_11_29_071003_create_notifications_table.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    /**
+     * Run the migrations.
+     */
+    public function up(): void
+    {
+        Schema::create('notifications', function (Blueprint $table) {
+            $table->uuid('id')->primary();
+            $table->string('type');
+            $table->morphs('notifiable');
+            $table->text('data');
+            $table->timestamp('read_at')->nullable();
+            $table->timestamps();
+        });
+    }
+
+    /**
+     * Reverse the migrations.
+     */
+    public function down(): void
+    {
+        Schema::dropIfExists('notifications');
+    }
+};
+
+
+===== 2025_11_29_080459_create_quiz_attempts_table.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::create('quiz_attempts', function (Blueprint $table) {
+            $table->id();
+            $table->foreignId('user_id')->constrained()->onDelete('cascade');
+            $table->foreignId('quiz_id')->constrained()->onDelete('cascade');
+            $table->decimal('score', 5, 2); // 0.00 to 100.00
+            $table->enum('status', ['passed', 'failed']);
+            $table->integer('attempt_number')->default(1);
+            $table->timestamps();
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('quiz_attempts');
+    }
+};
+
+
+===== 2025_12_02_000000_create_module_completion_approvals_table.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    /**
+     * Run the migrations.
+     */
+    public function up(): void
+    {
+        Schema::create('module_completion_approvals', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('training_module_id');
+            $table->unsignedBigInteger('user_id'); // learner
+            $table->string('status')->default('pending'); // pending, approved, rejected
+            $table->unsignedBigInteger('approved_by')->nullable();
+            $table->timestamp('approved_at')->nullable();
+            $table->text('notes')->nullable();
+            $table->timestamps();
+
+            $table->foreign('training_module_id')->references('id')->on('training_modules')->onDelete('cascade');
+            $table->foreign('user_id')->references('id')->on('users')->onDelete('cascade');
+            $table->foreign('approved_by')->references('id')->on('users')->nullOnDelete();
+
+            $table->unique(['training_module_id', 'user_id'], 'uniq_module_user_approval');
+        });
+    }
+
+    /**
+     * Reverse the migrations.
+     */
+    public function down(): void
+    {
+        Schema::dropIfExists('module_completion_approvals');
+    }
+};
+
+
+
+
+===== 2025_12_03_000003_add_unique_index_to_employee_id_on_users_table.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    /**
+     * Run the migrations.
+     */
+    public function up(): void
+    {
+        Schema::table('users', function (Blueprint $table) {
+            if (Schema::hasColumn('users', 'employee_id')) {
+                // Add a unique index to ensure employee IDs are globally unique
+                $table->unique('employee_id', 'users_employee_id_unique');
+            }
+        });
+    }
+
+    /**
+     * Reverse the migrations.
+     */
+    public function down(): void
+    {
+        Schema::table('users', function (Blueprint $table) {
+            if (Schema::hasColumn('users', 'employee_id')) {
+                $table->dropUnique('users_employee_id_unique');
+            }
+        });
+    }
+};
+
+
+
+
+===== 2025_12_04_000004_add_department_and_module_to_knowledge_files_table.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    /**
+     * Run the migrations.
+     */
+    public function up(): void
+    {
+        Schema::table('knowledge_files', function (Blueprint $table) {
+            if (!Schema::hasColumn('knowledge_files', 'department_id')) {
+                $table->foreignId('department_id')
+                    ->nullable()
+                    ->after('uploaded_by')
+                    ->constrained('departments')
+                    ->nullOnDelete();
+            }
+
+            if (!Schema::hasColumn('knowledge_files', 'training_module_id')) {
+                $table->foreignId('training_module_id')
+                    ->nullable()
+                    ->after('department_id')
+                    ->constrained('training_modules')
+                    ->cascadeOnDelete();
+            }
+        });
+    }
+
+    /**
+     * Reverse the migrations.
+     */
+    public function down(): void
+    {
+        Schema::table('knowledge_files', function (Blueprint $table) {
+            if (Schema::hasColumn('knowledge_files', 'training_module_id')) {
+                $table->dropConstrainedForeignId('training_module_id');
+            }
+
+            if (Schema::hasColumn('knowledge_files', 'department_id')) {
+                $table->dropConstrainedForeignId('department_id');
+            }
+        });
+    }
+};
+
+
+
+
+===== 2025_12_04_000005_add_issued_by_to_certificates_table.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    /**
+     * Run the migrations.
+     */
+    public function up(): void
+    {
+        Schema::table('certificates', function (Blueprint $table) {
+            if (!Schema::hasColumn('certificates', 'issued_by')) {
+                $table->foreignId('issued_by')
+                    ->nullable()
+                    ->after('user_id')
+                    ->constrained('users')
+                    ->nullOnDelete();
+            }
+        });
+    }
+
+    /**
+     * Reverse the migrations.
+     */
+    public function down(): void
+    {
+        Schema::table('certificates', function (Blueprint $table) {
+            if (Schema::hasColumn('certificates', 'issued_by')) {
+                $table->dropConstrainedForeignId('issued_by');
+            }
+        });
+    }
+};
+
+
+
+
+===== 2025_12_04_000006_create_enrollment_requests_table.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    /**
+     * Run the migrations.
+     */
+    public function up(): void
+    {
+        Schema::create('enrollment_requests', function (Blueprint $table) {
+            $table->id();
+            $table->foreignId('user_id')->constrained()->cascadeOnDelete();
+            $table->foreignId('training_module_id')->constrained()->cascadeOnDelete();
+            $table->enum('status', ['pending', 'approved', 'rejected'])->default('pending');
+            $table->timestamps();
+        });
+    }
+
+    /**
+     * Reverse the migrations.
+     */
+    public function down(): void
+    {
+        Schema::dropIfExists('enrollment_requests');
+    }
+};
+
+
+
+
+===== 2025_12_04_000007_add_quiz_progress_to_module_progress_table.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    /**
+     * Run the migrations.
+     */
+    public function up(): void
+    {
+        Schema::table('module_progress', function (Blueprint $table) {
+            if (!Schema::hasColumn('module_progress', 'lesson_percentage')) {
+                $table->float('lesson_percentage')->default(0)->after('total_lessons');
+            }
+            if (!Schema::hasColumn('module_progress', 'quiz_percentage')) {
+                $table->float('quiz_percentage')->default(0)->after('lesson_percentage');
+            }
+        });
+    }
+
+    /**
+     * Reverse the migrations.
+     */
+    public function down(): void
+    {
+        Schema::table('module_progress', function (Blueprint $table) {
+            if (Schema::hasColumn('module_progress', 'quiz_percentage')) {
+                $table->dropColumn('quiz_percentage');
+            }
+            if (Schema::hasColumn('module_progress', 'lesson_percentage')) {
+                $table->dropColumn('lesson_percentage');
+            }
+        });
+    }
+};
+
+
+
+
+===== 2025_12_04_000008_add_youtube_links_to_lessons_table.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::table('lessons', function (Blueprint $table) {
+            if (!Schema::hasColumn('lessons', 'youtube_links')) {
+                $table->text('youtube_links')->nullable()->after('youtube_link');
+            }
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::table('lessons', function (Blueprint $table) {
+            if (Schema::hasColumn('lessons', 'youtube_links')) {
+                $table->dropColumn('youtube_links');
+            }
+        });
+    }
+};
+
+
+
+
+===== 2026_10_21_000001_add_task_counters_to_module_progress_table.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::table('module_progress', function (Blueprint $table) {
+            if (! Schema::hasColumn('module_progress', 'completed_quizzes')) {
+                $table->unsignedInteger('completed_quizzes')->default(0)->after('completed_lessons');
+            }
+            if (! Schema::hasColumn('module_progress', 'total_quizzes')) {
+                $table->unsignedInteger('total_quizzes')->default(0)->after('completed_quizzes');
+            }
+            if (! Schema::hasColumn('module_progress', 'computed_at')) {
+                $table->timestamp('computed_at')->nullable()->after('last_accessed_at');
+            }
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::table('module_progress', function (Blueprint $table) {
+            foreach (['computed_at', 'total_quizzes', 'completed_quizzes'] as $column) {
+                if (Schema::hasColumn('module_progress', $column)) {
+                    $table->dropColumn($column);
+                }
+            }
+        });
+    }
+};
+
+
+===== 2026_10_21_000002_add_review_fields_to_lesson_completions_table.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    /**
+     * Lesson completions are reviewed by an instructor: they need a rejection
+     * state that survives the review (so the learner can see why and resubmit)
+     * and an audit trail of who reviewed them.
+     *
+     * The original enum('pending','approved') could not store 'rejected', which
+     * is why rejection used to delete the row outright.
+     */
+    public function up(): void
+    {
+        Schema::table('lesson_completions', function (Blueprint $table) {
+            $table->string('status', 20)->default('pending')->change();
+        });
+
+        Schema::table('lesson_completions', function (Blueprint $table) {
+            if (! Schema::hasColumn('lesson_completions', 'rejection_reason')) {
+                $table->text('rejection_reason')->nullable()->after('status');
+            }
+            if (! Schema::hasColumn('lesson_completions', 'reviewed_by')) {
+                $table->foreignId('reviewed_by')->nullable()->after('rejection_reason')
+                    ->constrained('users')->nullOnDelete();
+            }
+            if (! Schema::hasColumn('lesson_completions', 'reviewed_at')) {
+                $table->timestamp('reviewed_at')->nullable()->after('reviewed_by');
+            }
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::table('lesson_completions', function (Blueprint $table) {
+            if (Schema::hasColumn('lesson_completions', 'reviewed_at')) {
+                $table->dropColumn('reviewed_at');
+            }
+            if (Schema::hasColumn('lesson_completions', 'reviewed_by')) {
+                $table->dropConstrainedForeignId('reviewed_by');
+            }
+            if (Schema::hasColumn('lesson_completions', 'rejection_reason')) {
+                $table->dropColumn('rejection_reason');
+            }
+        });
+
+        // status stays a string on rollback: shrinking it back to an enum would
+        // truncate any 'rejected' rows that still exist.
+    }
+};
+
+
+===== 2026_10_21_000003_add_unique_index_to_assigned_modules_table.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        // Guard against duplicate enrollments (double-clicked approve/assign).
+        // Verified no duplicates exist before adding the index.
+        Schema::table('assigned_modules', function (Blueprint $table) {
+            $table->unique(['training_module_id', 'user_id'], 'assigned_modules_module_user_unique');
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::table('assigned_modules', function (Blueprint $table) {
+            $table->dropUnique('assigned_modules_module_user_unique');
+        });
+    }
+};
+
+
+===== 2026_10_21_000004_create_settings_table.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::create('settings', function (Blueprint $table) {
+            $table->id();
+            $table->string('key')->unique();
+            $table->text('value')->nullable();
+            $table->timestamps();
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('settings');
+    }
+};
+
+
+===== 2026_10_21_000005_create_activity_logs_table.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::create('activity_logs', function (Blueprint $table) {
+            $table->id();
+            $table->foreignId('user_id')->nullable()->constrained()->nullOnDelete();
+            $table->string('action', 191);
+            $table->string('method', 10);
+            $table->string('path');
+            $table->string('subject_type')->nullable();
+            $table->unsignedBigInteger('subject_id')->nullable();
+            $table->string('description')->nullable();
+            $table->json('meta')->nullable();
+            $table->string('ip', 45)->nullable();
+            $table->timestamp('created_at')->nullable();
+
+            $table->index(['user_id', 'created_at']);
+            $table->index('action');
+            $table->index('created_at');
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('activity_logs');
+    }
+};
+
+
+===== 2026_10_21_000006_add_signature_path_to_users_table.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::table('users', function (Blueprint $table) {
+            if (! Schema::hasColumn('users', 'signature_path')) {
+                $table->string('signature_path')->nullable()->after('remember_token');
+            }
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::table('users', function (Blueprint $table) {
+            if (Schema::hasColumn('users', 'signature_path')) {
+                $table->dropColumn('signature_path');
+            }
+        });
+    }
+};
+
+
+===== 2026_10_23_000001_create_learning_time_logs_table.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+/**
+ * Aggregate table for "time on course".
+ *
+ * One row = one learner, one module, one lesson (0 = module overview page)
+ * on one calendar day. The browser sends heartbeats; the API increments
+ * `seconds` on the matching row instead of inserting a new row per beat,
+ * so the table stays small and report queries stay cheap.
+ */
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::create('learning_time_logs', function (Blueprint $table) {
+            $table->id();
+            $table->foreignId('user_id')->constrained()->cascadeOnDelete();
+            $table->foreignId('training_module_id')->constrained()->cascadeOnDelete();
+            // 0 instead of NULL so the unique index still applies to overview time.
+            $table->unsignedBigInteger('lesson_id')->default(0);
+            $table->unsignedInteger('seconds')->default(0);
+            $table->date('tracked_on');
+            $table->timestamps();
+
+            $table->unique(
+                ['user_id', 'training_module_id', 'lesson_id', 'tracked_on'],
+                'learning_time_unique_day'
+            );
+            $table->index(['training_module_id', 'tracked_on']);
+            $table->index(['user_id', 'tracked_on']);
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('learning_time_logs');
+    }
+};
+
+
+===== 2026_10_26_000001_add_assessment_controls_to_quizzes.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+/**
+ * R8 — assessment controls.
+ *
+ * quizzes:             how the quiz behaves (timing, attempts, ordering)
+ * quiz_attempts:       the lifecycle of one sitting (started → submitted)
+ *
+ * All columns are nullable or safely defaulted, so existing quizzes keep
+ * working exactly as before until an instructor opts in.
+ */
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::table('quizzes', function (Blueprint $table) {
+            $table->unsignedSmallInteger('time_limit_minutes')->nullable()->after('passing_score');
+            $table->unsignedSmallInteger('attempts_allowed')->default(0)->after('time_limit_minutes');
+            $table->unsignedSmallInteger('cooldown_minutes')->default(0)->after('attempts_allowed');
+            $table->boolean('shuffle_questions')->default(false)->after('cooldown_minutes');
+            $table->boolean('shuffle_options')->default(false)->after('shuffle_questions');
+        });
+
+        Schema::table('quiz_attempts', function (Blueprint $table) {
+            $table->timestamp('started_at')->nullable()->after('attempt_number');
+            $table->timestamp('expires_at')->nullable()->after('started_at');
+            $table->timestamp('submitted_at')->nullable()->after('expires_at');
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::table('quizzes', function (Blueprint $table) {
+            $table->dropColumn([
+                'time_limit_minutes',
+                'attempts_allowed',
+                'cooldown_minutes',
+                'shuffle_questions',
+                'shuffle_options',
+            ]);
+        });
+
+        Schema::table('quiz_attempts', function (Blueprint $table) {
+            $table->dropColumn(['started_at', 'expires_at', 'submitted_at']);
+        });
+    }
+};
+
+
+===== 2026_10_26_000002_add_department_advisors_and_profile_fields.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+/**
+ * Course ownership and learner support.
+ *
+ *   training_modules.department_id  who the course belongs to (nullable, so
+ *                                   existing courses keep working)
+ *   module_advisors                 instructors/advisors a learner can ask for
+ *                                   help; any number per course
+ *   users.*                         the profile fields HR actually needs when
+ *                                   onboarding: title, phone, office, type
+ */
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::table('training_modules', function (Blueprint $table) {
+            $table->foreignId('department_id')->nullable()->after('category_id')
+                ->constrained('departments')->nullOnDelete();
+        });
+
+        Schema::create('module_advisors', function (Blueprint $table) {
+            $table->id();
+            $table->foreignId('training_module_id')->constrained()->cascadeOnDelete();
+            $table->foreignId('user_id')->constrained()->cascadeOnDelete();
+            $table->foreignId('assigned_by')->nullable()->constrained('users')->nullOnDelete();
+            $table->timestamps();
+
+            $table->unique(['training_module_id', 'user_id']);
+        });
+
+        Schema::table('users', function (Blueprint $table) {
+            $table->string('job_title')->nullable()->after('department_id');
+            $table->string('phone', 32)->nullable()->after('job_title');
+            $table->string('office_location')->nullable()->after('phone');
+            $table->string('employment_type', 32)->nullable()->after('office_location');
+            $table->date('hire_date')->nullable()->after('employment_type');
+            $table->foreignId('manager_id')->nullable()->after('hire_date')
+                ->constrained('users')->nullOnDelete();
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::table('users', function (Blueprint $table) {
+            $table->dropConstrainedForeignId('manager_id');
+            $table->dropColumn(['job_title', 'phone', 'office_location', 'employment_type', 'hire_date']);
+        });
+
+        Schema::dropIfExists('module_advisors');
+
+        Schema::table('training_modules', function (Blueprint $table) {
+            $table->dropConstrainedForeignId('department_id');
+        });
+    }
+};
+
+
+===== 2026_10_27_000001_create_media_items_table.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
+
+/**
+ * Modules and lessons used to hold exactly one PDF and one video each
+ * (pdf_file_path / video_file_path / video_path columns). Both now support any
+ * number of documents and videos, so the files move into their own table.
+ *
+ * Existing single files are copied across here and the legacy columns are
+ * cleared, which keeps a course from showing the same document twice.
+ */
+return new class extends Migration
+{
+    private const KIND_VIDEO = 'video';
+
+    private const KIND_DOCUMENT = 'document';
+
+    public function up(): void
+    {
+        if (! Schema::hasTable('media_items')) {
+            Schema::create('media_items', function (Blueprint $table) {
+                $table->id();
+                $table->morphs('mediable');
+                $table->string('kind', 20); // video | document
+                $table->string('title')->nullable();
+                $table->string('file_path');
+                $table->string('original_name')->nullable();
+                $table->string('mime_type')->nullable();
+                $table->unsignedBigInteger('size_bytes')->nullable();
+                $table->unsignedInteger('position')->default(0);
+                $table->timestamps();
+
+                $table->index(['mediable_type', 'mediable_id', 'kind', 'position'], 'media_items_owner_kind_position_index');
+            });
+        }
+
+        $this->backfill();
+    }
+
+    public function down(): void
+    {
+        // Put the first file of each kind back on the legacy columns so the
+        // previous code keeps working, then drop the table.
+        if (Schema::hasTable('media_items')) {
+            foreach (['App\Models\TrainingModule', 'App\Models\Lesson'] as $type) {
+                $owners = DB::table('media_items')->where('mediable_type', $type)->distinct()->pluck('mediable_id');
+                $table = $type === 'App\Models\Lesson' ? 'lessons' : 'training_modules';
+
+                foreach ($owners as $ownerId) {
+                    $video = $this->firstPath($type, $ownerId, self::KIND_VIDEO);
+                    $document = $this->firstPath($type, $ownerId, self::KIND_DOCUMENT);
+
+                    $values = [];
+                    if ($document) {
+                        $values['pdf_file_path'] = $document;
+                    }
+                    if ($video) {
+                        $values[$table === 'lessons' ? 'video_path' : 'video_file_path'] = $video;
+                    }
+
+                    if ($values !== []) {
+                        DB::table($table)->where('id', $ownerId)->update($values);
+                    }
+                }
+            }
+
+            Schema::dropIfExists('media_items');
+        }
+    }
+
+    private function backfill(): void
+    {
+        if (! Schema::hasTable('media_items')) {
+            return;
+        }
+
+        $this->migrateOwner(
+            type: 'App\Models\TrainingModule',
+            table: 'training_modules',
+            videoColumn: 'video_file_path',
+            documentColumns: ['pdf_file_path'],
+        );
+
+        $this->migrateOwner(
+            type: 'App\Models\Lesson',
+            table: 'lessons',
+            videoColumn: 'video_path',
+            documentColumns: ['pdf_file_path', 'attachment_path'],
+        );
+    }
+
+    /**
+     * @param  array<int, string>  $documentColumns
+     */
+    private function migrateOwner(string $type, string $table, ?string $videoColumn, array $documentColumns): void
+    {
+        if (! Schema::hasTable($table)) {
+            return;
+        }
+
+        $columns = array_values(array_filter(array_merge(
+            $videoColumn ? [$videoColumn] : [],
+            $documentColumns
+        ), fn ($column) => Schema::hasColumn($table, $column)));
+
+        if ($columns === []) {
+            return;
+        }
+
+        $rows = DB::table($table)->select(array_merge(['id'], $columns))->get();
+
+        foreach ($rows as $row) {
+            $position = 0;
+            $cleared = [];
+
+            if ($videoColumn && ! empty($row->{$videoColumn})) {
+                if ($this->moveFile($type, $row->id, self::KIND_VIDEO, $row->{$videoColumn}, $position)) {
+                    $cleared[$videoColumn] = null;
+                }
+            }
+
+            foreach ($documentColumns as $column) {
+                if (empty($row->{$column})) {
+                    continue;
+                }
+
+                // attachments may be external URLs — leave those where they are
+                if (str_contains((string) $row->{$column}, '://')) {
+                    continue;
+                }
+
+                if ($this->moveFile($type, $row->id, self::KIND_DOCUMENT, $row->{$column}, $position)) {
+                    $cleared[$column] = null;
+                }
+            }
+
+            if ($cleared !== []) {
+                DB::table($table)->where('id', $row->id)->update($cleared);
+            }
+        }
+    }
+
+    private function moveFile(string $type, int $ownerId, string $kind, string $path, int &$position): bool
+    {
+        $exists = DB::table('media_items')
+            ->where('mediable_type', $type)
+            ->where('mediable_id', $ownerId)
+            ->where('file_path', $path)
+            ->exists();
+
+        if ($exists) {
+            return true;
+        }
+
+        $position += 10;
+        $name = basename($path);
+
+        DB::table('media_items')->insert([
+            'mediable_type' => $type,
+            'mediable_id' => $ownerId,
+            'kind' => $kind,
+            'title' => null,
+            'file_path' => $path,
+            'original_name' => $name,
+            'mime_type' => $this->guessMime($name, $kind),
+            'size_bytes' => null,
+            'position' => $position,
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        return true;
+    }
+
+    private function firstPath(string $type, int $ownerId, string $kind): ?string
+    {
+        return DB::table('media_items')
+            ->where('mediable_type', $type)
+            ->where('mediable_id', $ownerId)
+            ->where('kind', $kind)
+            ->orderBy('position')
+            ->orderBy('id')
+            ->value('file_path');
+    }
+
+    private function guessMime(string $name, string $kind): string
+    {
+        $extension = strtolower(pathinfo($name, PATHINFO_EXTENSION));
+
+        return match ($extension) {
+            'pdf' => 'application/pdf',
+            'mp4' => 'video/mp4',
+            'mov' => 'video/quicktime',
+            'avi' => 'video/x-msvideo',
+            'wmv' => 'video/x-ms-wmv',
+            'webm' => 'video/webm',
+            default => $kind === self::KIND_VIDEO ? 'video/mp4' : 'application/octet-stream',
+        };
+    }
+};
+
+
+===== 2026_10_28_000001_create_module_prerequisites_table.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+/**
+ * Course prerequisites — a course can require one or more other courses.
+ *
+ * A learner may only enrol once every prerequisite is completed, which is
+ * checked in PrerequisiteService against the learner's completion history.
+ */
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::create('module_prerequisites', function (Blueprint $table) {
+            $table->id();
+            // The course that carries the requirement…
+            $table->foreignId('training_module_id')->constrained('training_modules')->cascadeOnDelete();
+            // …and the course that must be finished first.
+            $table->foreignId('prerequisite_module_id')->constrained('training_modules')->cascadeOnDelete();
+            $table->timestamps();
+
+            // One requirement per course pair, no duplicates.
+            $table->unique(['training_module_id', 'prerequisite_module_id'], 'module_prerequisites_unique');
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('module_prerequisites');
+    }
+};
+
+
+===== 2026_10_29_000001_add_department_details.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::table('departments', function (Blueprint $table) {
+            $table->string('location')->nullable()->after('name');
+            $table->foreignId('department_head_id')->nullable()->after('location')
+                ->constrained('users')->nullOnDelete();
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::table('departments', function (Blueprint $table) {
+            $table->dropConstrainedForeignId('department_head_id');
+            $table->dropColumn('location');
+        });
+    }
+};
+
+
+===== 2026_10_29_000002_create_workflow_notification_deliveries_table.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::create('workflow_notification_deliveries', function (Blueprint $table) {
+            $table->id();
+            $table->foreignId('user_id')->constrained()->cascadeOnDelete();
+            $table->string('event_key', 190);
+            $table->timestamps();
+
+            $table->unique(['user_id', 'event_key']);
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('workflow_notification_deliveries');
+    }
+};
+
+
+===== 2026_10_29_000003_add_course_renewal_cycles.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::table('assigned_modules', function (Blueprint $table) {
+            $table->unsignedInteger('cycle_number')->default(1)->after('status');
+        });
+
+        Schema::table('certificates', function (Blueprint $table) {
+            $table->unsignedInteger('cycle_number')->default(1)->after('valid_until');
+            $table->unique(
+                ['user_id', 'training_module_id', 'cycle_number'],
+                'certificates_user_module_cycle_unique'
+            );
+        });
+
+        Schema::create('certificate_renewals', function (Blueprint $table) {
+            $table->id();
+            $table->foreignId('certificate_id')->unique()->constrained()->cascadeOnDelete();
+            $table->foreignId('assigned_module_id')->constrained()->cascadeOnDelete();
+            $table->unsignedInteger('cycle_number');
+            $table->date('valid_until');
+            $table->string('status', 32);
+            $table->json('progress_snapshot')->nullable();
+            $table->timestamp('enrolled_at')->nullable();
+            $table->timestamps();
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('certificate_renewals');
+
+        Schema::table('certificates', function (Blueprint $table) {
+            $table->dropUnique('certificates_user_module_cycle_unique');
+            $table->dropColumn('cycle_number');
+        });
+
+        Schema::table('assigned_modules', function (Blueprint $table) {
+            $table->dropColumn('cycle_number');
+        });
+    }
+};
+
+
+===== 2026_10_30_000001_add_learning_mode_and_lesson_quizzes.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration {
+    public function up(): void
+    {
+        Schema::table('training_modules', function (Blueprint $table) {
+            $table->string('course_type')->default('free')->after('status');
+        });
+
+        Schema::table('quizzes', function (Blueprint $table) {
+            $table->foreignId('lesson_id')->nullable()->after('training_module_id')->constrained()->cascadeOnDelete();
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::table('quizzes', function (Blueprint $table) {
+            $table->dropConstrainedForeignId('lesson_id');
+        });
+        Schema::table('training_modules', fn (Blueprint $table) => $table->dropColumn('course_type'));
+    }
+};
+
+
+===== 2026_11_02_000001_create_course_assignments_and_submissions.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::table('training_modules', function (Blueprint $table) {
+            $table->boolean('peer_feedback_required')->default(false)->after('course_type');
+        });
+
+        Schema::create('course_assignments', function (Blueprint $table) {
+            $table->id();
+            $table->foreignId('training_module_id')->constrained()->cascadeOnDelete();
+            $table->foreignId('created_by')->constrained('users')->cascadeOnDelete();
+            $table->string('title');
+            $table->longText('instructions')->nullable();
+            $table->dateTime('due_at')->nullable();
+            $table->json('allowed_extensions')->default('["pdf","doc","docx","xls","xlsx","ppt","pptx"]');
+            $table->boolean('peer_review_enabled')->default(false);
+            $table->unsignedTinyInteger('peer_reviews_required')->default(1);
+            $table->timestamps();
+            $table->index(['training_module_id', 'due_at']);
+        });
+
+        Schema::create('assignment_submissions', function (Blueprint $table) {
+            $table->id();
+            $table->foreignId('course_assignment_id')->constrained()->cascadeOnDelete();
+            $table->foreignId('learner_id')->constrained('users')->cascadeOnDelete();
+            $table->string('file_path');
+            $table->string('original_filename');
+            $table->string('mime_type', 150)->nullable();
+            $table->unsignedBigInteger('file_size');
+            $table->text('learner_note')->nullable();
+            $table->enum('status', ['submitted', 'peer_review', 'instructor_review', 'passed', 'failed'])->default('submitted');
+            $table->foreignId('reviewed_by')->nullable()->constrained('users')->nullOnDelete();
+            $table->enum('result', ['pass', 'fail'])->nullable();
+            $table->text('instructor_feedback')->nullable();
+            $table->dateTime('reviewed_at')->nullable();
+            $table->timestamps();
+            $table->unique(['course_assignment_id', 'learner_id']);
+            $table->index(['status', 'created_at']);
+        });
+
+        Schema::create('peer_reviews', function (Blueprint $table) {
+            $table->id();
+            $table->foreignId('assignment_submission_id')->constrained()->cascadeOnDelete();
+            $table->foreignId('reviewer_id')->constrained('users')->cascadeOnDelete();
+            $table->enum('status', ['assigned', 'submitted', 'approved', 'rejected'])->default('assigned');
+            $table->text('feedback')->nullable();
+            $table->foreignId('reviewed_by_instructor')->nullable()->constrained('users')->nullOnDelete();
+            $table->text('instructor_note')->nullable();
+            $table->dateTime('instructor_reviewed_at')->nullable();
+            $table->timestamps();
+            $table->unique(['assignment_submission_id', 'reviewer_id']);
+            $table->index(['reviewed_by_instructor', 'status']);
+        });
+
+        Schema::create('assignment_discussions', function (Blueprint $table) {
+            $table->id();
+            $table->foreignId('course_assignment_id')->constrained()->cascadeOnDelete();
+            $table->foreignId('assignment_submission_id')->nullable()->constrained()->cascadeOnDelete();
+            $table->foreignId('created_by')->constrained('users')->cascadeOnDelete();
+            $table->string('title')->nullable();
+            $table->longText('body');
+            $table->boolean('is_instructor_only')->default(false);
+            $table->timestamps();
+            $table->index(['course_assignment_id', 'created_at']);
+        });
+
+        Schema::create('assignment_discussion_comments', function (Blueprint $table) {
+            $table->id();
+            $table->foreignId('discussion_id')->constrained('assignment_discussions')->cascadeOnDelete();
+            $table->foreignId('created_by')->constrained('users')->cascadeOnDelete();
+            $table->foreignId('parent_comment_id')->nullable()->constrained('assignment_discussion_comments')->cascadeOnDelete();
+            $table->longText('body');
+            $table->foreignId('moderated_by')->nullable()->constrained('users')->nullOnDelete();
+            $table->dateTime('moderated_at')->nullable();
+            $table->string('moderation_note')->nullable();
+            $table->timestamps();
+            $table->index(['discussion_id', 'created_at']);
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('assignment_discussion_comments');
+        Schema::dropIfExists('assignment_discussions');
+        Schema::dropIfExists('peer_reviews');
+        Schema::dropIfExists('assignment_submissions');
+        Schema::dropIfExists('course_assignments');
+        Schema::table('training_modules', function (Blueprint $table) {
+            $table->dropColumn('peer_feedback_required');
+        });
+    }
+};
+
+
+===== 2026_11_02_000002_add_assignment_submission_required_to_training_modules.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        if (! Schema::hasColumn('training_modules', 'assignment_submission_required')) {
+            Schema::table('training_modules', function (Blueprint $table) {
+                $table->boolean('assignment_submission_required')->default(false)->after('course_type');
+            });
+        }
+    }
+
+    public function down(): void
+    {
+        if (Schema::hasColumn('training_modules', 'assignment_submission_required')) {
+            Schema::table('training_modules', function (Blueprint $table) {
+                $table->dropColumn('assignment_submission_required');
+            });
+        }
+    }
+};
+
+
+===== 2026_11_03_000001_add_course_catalog_details_to_training_modules.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::table('training_modules', function (Blueprint $table) {
+            $table->text('training_topics')->nullable();
+            $table->text('learning_outcomes')->nullable();
+            $table->text('methodology')->nullable();
+            $table->text('target_audience')->nullable();
+            $table->string('modality', 100)->nullable();
+            $table->string('start_date_description', 255)->nullable();
+            $table->string('difficulty_level', 100)->nullable();
+            $table->string('certificate_description', 255)->nullable();
+            $table->string('provider_name', 255)->nullable();
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::table('training_modules', function (Blueprint $table) {
+            $table->dropColumn([
+                'training_topics', 'learning_outcomes', 'methodology', 'target_audience',
+                'modality', 'start_date_description', 'difficulty_level',
+                'certificate_description', 'provider_name',
+            ]);
+        });
+    }
+};
+
+
+===== 2026_11_03_000002_add_assignment_brief_attachments.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::table('course_assignments', function (Blueprint $table) {
+            $table->string('attachment_path')->nullable()->after('instructions');
+            $table->string('attachment_name')->nullable()->after('attachment_path');
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::table('course_assignments', function (Blueprint $table) {
+            $table->dropColumn(['attachment_path', 'attachment_name']);
+        });
+    }
+};
+
+
+===== 2026_11_03_000003_add_first_opened_at_to_module_progress.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        if (! Schema::hasColumn('module_progress', 'first_opened_at')) {
+            Schema::table('module_progress', function (Blueprint $table) {
+                $table->timestamp('first_opened_at')->nullable()->after('last_accessed_at');
+            });
+        }
+    }
+
+    public function down(): void
+    {
+        if (Schema::hasColumn('module_progress', 'first_opened_at')) {
+            Schema::table('module_progress', function (Blueprint $table) {
+                $table->dropColumn('first_opened_at');
+            });
+        }
+    }
+};
+
+
+===== 2026_11_03_000004_ensure_first_opened_at_on_module_progress.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    /** Repair installations where the earlier migration was recorded without its column. */
+    public function up(): void
+    {
+        if (Schema::hasTable('module_progress') && ! Schema::hasColumn('module_progress', 'first_opened_at')) {
+            Schema::table('module_progress', function (Blueprint $table) {
+                $table->timestamp('first_opened_at')->nullable()->after('last_accessed_at');
+            });
+        }
+    }
+
+    public function down(): void
+    {
+        // The original feature migration owns this column; keep rollback idempotent.
+    }
+};
+
+
+===== 2026_11_07_000001_add_created_by_to_lessons_table.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
+
+/**
+ * Lessons remember who wrote them.
+ *
+ * Editing is per-lesson, not per-course: an instructor may add lessons to a
+ * course they advise for a manager, but a colleague's lessons stay read-only
+ * unless an admin steps in. Existing rows inherit the course author.
+ */
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::table('lessons', function (Blueprint $table) {
+            $table->foreignId('created_by')
+                ->nullable()
+                ->after('training_module_id')
+                ->constrained('users')
+                ->nullOnDelete();
+        });
+
+        DB::statement(
+            'UPDATE lessons SET created_by = (
+                SELECT training_modules.created_by
+                FROM training_modules
+                WHERE training_modules.id = lessons.training_module_id
+            )'
+        );
+    }
+
+    public function down(): void
+    {
+        Schema::table('lessons', function (Blueprint $table) {
+            $table->dropConstrainedForeignId('created_by');
+        });
+    }
+};
+
+===== 2026_11_07_000002_add_decision_fields_to_approval_tables.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+/**
+ * Every approval queue now records the same three things: who decided, when,
+ * and why. Lesson completions and module completions already had equivalents;
+ * enrollment requests and retake requests gain them here so all four queues can
+ * share one review screen and one history format.
+ */
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::table('enrollment_requests', function (Blueprint $table) {
+            $table->foreignId('decided_by')->nullable()->after('status')->constrained('users')->nullOnDelete();
+            $table->timestamp('decided_at')->nullable()->after('decided_by');
+            $table->text('decision_reason')->nullable()->after('decided_at');
+        });
+
+        Schema::table('retake_requests', function (Blueprint $table) {
+            $table->text('decision_reason')->nullable()->after('approved_at');
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::table('enrollment_requests', function (Blueprint $table) {
+            $table->dropConstrainedForeignId('decided_by');
+            $table->dropColumn(['decided_at', 'decision_reason']);
+        });
+
+        Schema::table('retake_requests', function (Blueprint $table) {
+            $table->dropColumn('decision_reason');
+        });
+    }
+};

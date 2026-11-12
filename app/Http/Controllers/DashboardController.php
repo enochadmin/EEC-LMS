@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Models\ActivityLog;
 use App\Models\AssignedModule;
 use App\Models\Certificate;
 use App\Models\Department;
@@ -16,8 +17,12 @@ use App\Models\Quiz;
 use App\Models\TrainingModule;
 use App\Models\User;
 use App\Models\UserAnswer;
+use App\Models\ModuleCompletionApproval;
+use App\Models\RetakeRequest;
+use App\Services\DashboardAnalyticsService;
 use App\Services\InstructorInsightsService;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Pagination\LengthAwarePaginator;
 
 class DashboardController extends Controller
@@ -31,7 +36,7 @@ class DashboardController extends Controller
         }
 
         $isRealAdmin = $user->hasRole('admin');
-        $isInstructor = $user->hasRole('instructor');
+        $isInstructor = $user->hasAnyRole(['instructor', 'instructor_manager']);
 
         $managedAssignments = collect();
         $managedModuleIds = collect();
@@ -617,10 +622,15 @@ class DashboardController extends Controller
         $resume = null;
 
         if ($learnerModuleIds->isNotEmpty()) {
+            $progressColumns = ['training_module_id', 'percentage', 'last_accessed_at'];
+            $hasFirstOpenedAt = Schema::hasColumn('module_progress', 'first_opened_at');
+            if ($hasFirstOpenedAt) {
+                $progressColumns[] = 'first_opened_at';
+            }
             $incomplete = ModuleProgress::where('user_id', $user->id)
                 ->whereIn('training_module_id', $learnerModuleIdArray)
                 ->where('percentage', '<', 100)
-                ->get(['training_module_id', 'percentage', 'last_accessed_at']);
+                ->get($progressColumns);
 
             if ($incomplete->isNotEmpty()) {
                 $incompleteIds = $incomplete->pluck('training_module_id')->all();
@@ -630,7 +640,13 @@ class DashboardController extends Controller
                     ->orderByDesc('updated_at')
                     ->first();
 
-                $chosen = $incomplete->sortByDesc(function ($row) use ($lastHeartbeat) {
+                $opened = $hasFirstOpenedAt
+                    ? $incomplete->filter(fn ($row) => $row->first_opened_at !== null)
+                    : collect();
+                $hasOpened = $opened->isNotEmpty();
+                $candidates = $hasOpened ? $opened : $incomplete;
+
+                $chosen = $candidates->sortByDesc(function ($row) use ($lastHeartbeat) {
                     $heartbeat = ($lastHeartbeat && (int) $lastHeartbeat->training_module_id === (int) $row->training_module_id)
                         ? $lastHeartbeat->updated_at?->timestamp
                         : null;
@@ -661,6 +677,7 @@ class DashboardController extends Controller
                         'percentage' => round((float) $chosen->percentage, 1),
                         'minutes_left' => (int) $remaining->sum('estimated_minutes'),
                         'lessons_left' => $remaining->count(),
+                        'has_opened' => $hasOpened,
                     ];
                 }
             }
@@ -675,7 +692,14 @@ class DashboardController extends Controller
             $instructorInsights['recommendations_paginated'] = $this->paginateCollection(collect($instructorInsights['recommendations']), 3, 'recommendations_page');
         }
 
+        $analytics = $isRealAdmin
+            ? null
+            : ($isInstructor
+                ? app(DashboardAnalyticsService::class)->forInstructor($user)
+                : app(DashboardAnalyticsService::class)->forLearner($user));
+
         return view('dashboard', [
+            'analytics' => $analytics,
             'stats' => $stats,
             'userStats' => $userStats,
             'adminStats' => $adminStats,
@@ -713,47 +737,252 @@ class DashboardController extends Controller
         );
     }
 
+    /**
+     * Institute-wide landing page for administrators.
+     *
+     * Everything here is aggregated from the real tables — no demo numbers.
+     * The page needs four things: headline counts with month-over-month
+     * movement, a 12-month activity series for the trend chart, completion
+     * aggregates for the gauge, and the work waiting on a decision.
+     */
     private function adminDashboard()
     {
         $learner = fn ($query) => $query->role('learner');
 
-        $dashboard = [
-            'counts' => [
-                'users' => User::count(),
-                'learners' => User::role('learner')->count(),
-                'departments' => Department::count(),
-                'active_courses' => TrainingModule::where('status', 'published')->count(),
-                'enrollments' => AssignedModule::whereHas('user', $learner)->count(),
-                'pending_requests' => EnrollmentRequest::where('status', 'pending')
-                    ->whereHas('user', $learner)
-                    ->count(),
-                'certificates' => Certificate::whereHas('user', $learner)->count(),
-                'certified_learners' => Certificate::whereHas('user', $learner)
-                    ->distinct('user_id')
-                    ->count('user_id'),
-            ],
+        $thisMonth = now()->startOfMonth();
+        $lastMonthStart = now()->copy()->subMonthNoOverflow()->startOfMonth();
+        $lastMonthEnd = now()->copy()->subMonthNoOverflow()->endOfMonth();
+
+        // ---- Headline counts ----------------------------------------------
+        $counts = [
+            'users' => User::count(),
+            'learners' => User::role('learner')->count(),
+            'departments' => Department::count(),
+            'courses' => TrainingModule::count(),
+            'active_courses' => TrainingModule::where('status', 'published')->count(),
+            'enrollments' => AssignedModule::whereHas('user', $learner)->count(),
+            'pending_requests' => EnrollmentRequest::where('status', 'pending')
+                ->whereHas('user', $learner)
+                ->count(),
+            'certificates' => Certificate::whereHas('user', $learner)->count(),
+            'certified_learners' => Certificate::whereHas('user', $learner)
+                ->distinct('user_id')
+                ->count('user_id'),
+        ];
+
+        // ---- This month vs last month -------------------------------------
+        $thisMonthCounts = [
+            'learners' => User::role('learner')->where('created_at', '>=', $thisMonth)->count(),
+            'enrollments' => AssignedModule::whereHas('user', $learner)
+                ->where('created_at', '>=', $thisMonth)
+                ->count(),
+            'certificates' => Certificate::whereHas('user', $learner)
+                ->where('issued_at', '>=', $thisMonth->toDateString())
+                ->count(),
+            'courses' => TrainingModule::where('created_at', '>=', $thisMonth)->count(),
+        ];
+
+        $lastMonthCounts = [
             'learners' => User::role('learner')
-                ->with('department')
-                ->latest()
-                ->paginate(5, ['*'], 'learners_page'),
-            'departments' => Department::withCount(['users as learners_count' => $learner])
-                ->orderBy('name')
-                ->paginate(5, ['*'], 'departments_page'),
-            'courses' => TrainingModule::withCount([
-                    'assignments as learner_enrollments_count' => fn ($query) => $query->whereHas('user', $learner),
-                ])
-                ->orderByDesc('learner_enrollments_count')
-                ->orderBy('title')
-                ->paginate(5, ['*'], 'courses_page'),
-            'enrollments' => AssignedModule::with(['user.department', 'module'])
-                ->whereHas('user', $learner)
-                ->latest()
-                ->paginate(5, ['*'], 'enrollments_page'),
-            'requests' => EnrollmentRequest::with(['user.department', 'module'])
-                ->where('status', 'pending')
-                ->whereHas('user', $learner)
-                ->latest()
-                ->paginate(5, ['*'], 'requests_page'),
+                ->whereBetween('created_at', [$lastMonthStart, $lastMonthEnd])
+                ->count(),
+            'enrollments' => AssignedModule::whereHas('user', $learner)
+                ->whereBetween('created_at', [$lastMonthStart, $lastMonthEnd])
+                ->count(),
+            'certificates' => Certificate::whereHas('user', $learner)
+                ->whereBetween('issued_at', [$lastMonthStart->toDateString(), $lastMonthEnd->toDateString()])
+                ->count(),
+            'courses' => TrainingModule::whereBetween('created_at', [$lastMonthStart, $lastMonthEnd])->count(),
+        ];
+
+        $movement = [];
+        foreach ($thisMonthCounts as $key => $current) {
+            $previous = $lastMonthCounts[$key];
+
+            $movement[$key] = [
+                'current' => $current,
+                'previous' => $previous,
+                // A percentage against zero says nothing, so the view falls
+                // back to "n new" when there is no baseline.
+                'percent' => $previous > 0
+                    ? round((($current - $previous) / $previous) * 100, 1)
+                    : null,
+                'direction' => $current >= $previous ? 'up' : 'down',
+            ];
+        }
+
+        // ---- Completion aggregates (gauge + tables) -----------------------
+        $progressBase = ModuleProgress::query()->enrolledOnly();
+        $totalRows = (clone $progressBase)->count();
+        $completedRows = (clone $progressBase)->where('percentage', '>=', 100)->count();
+        $inProgressRows = (clone $progressBase)
+            ->where('percentage', '>', 0)
+            ->where('percentage', '<', 100)
+            ->count();
+        $notStartedRows = (clone $progressBase)->where('percentage', '<=', 0)->count();
+        $averageProgress = (float) ((clone $progressBase)->avg('percentage') ?? 0);
+
+        $completion = [
+            'target' => 80,
+            'total' => $totalRows,
+            'completed' => $completedRows,
+            'in_progress' => $inProgressRows,
+            'not_started' => $notStartedRows,
+            'avg_progress' => round($averageProgress, 1),
+            'rate' => $totalRows > 0 ? round(($completedRows / $totalRows) * 100, 1) : 0.0,
+        ];
+
+        // ---- 12-month activity series -------------------------------------
+        $months = collect(range(11, 0))
+            ->map(fn ($offset) => now()->startOfMonth()->subMonthsNoOverflow($offset));
+        $rangeStart = $months->first();
+
+        $bucketByMonth = function ($rows, string $column = 'created_at') {
+            return collect($rows)
+                ->groupBy(fn ($row) => optional($row->{$column})->format('Y-m'))
+                ->map(fn ($group) => $group->count());
+        };
+
+        $enrolmentsByMonth = $bucketByMonth(
+            AssignedModule::where('created_at', '>=', $rangeStart)->get(['created_at'])
+        );
+
+        $lessonsByMonth = $bucketByMonth(
+            LessonCompletion::where('status', 'approved')
+                ->where('created_at', '>=', $rangeStart)
+                ->get(['created_at'])
+        );
+
+        $certificatesByMonth = $bucketByMonth(
+            Certificate::where('issued_at', '>=', $rangeStart->toDateString())->get(['issued_at']),
+            'issued_at'
+        );
+
+        $activity = [
+            'labels' => $months->map(fn ($month) => $month->format('M'))->all(),
+            'periods' => $months->map(fn ($month) => $month->format('M Y'))->all(),
+            'enrollments' => $months->map(fn ($month) => (int) $enrolmentsByMonth->get($month->format('Y-m'), 0))->all(),
+            'completions' => $months->map(fn ($month) => (int) $lessonsByMonth->get($month->format('Y-m'), 0))->all(),
+            'certificates' => $months->map(fn ($month) => (int) $certificatesByMonth->get($month->format('Y-m'), 0))->all(),
+        ];
+
+        // ---- Learners per department --------------------------------------
+        $departmentLearners = Department::withCount(['users as learners_count' => $learner])
+            ->get(['id', 'name']);
+
+        $enrolmentsByDepartment = DB::table('assigned_modules')
+            ->join('users', 'assigned_modules.user_id', '=', 'users.id')
+            ->whereNotNull('users.department_id')
+            ->select('users.department_id', DB::raw('COUNT(*) as total'))
+            ->groupBy('users.department_id')
+            ->pluck('total', 'department_id');
+
+        $progressByDepartment = DB::table('module_progress')
+            ->join('users', 'module_progress.user_id', '=', 'users.id')
+            ->whereNotNull('users.department_id')
+            ->select('users.department_id', DB::raw('AVG(module_progress.percentage) as average'))
+            ->groupBy('users.department_id')
+            ->pluck('average', 'department_id');
+
+        $departmentTotal = max((int) $departmentLearners->sum('learners_count'), 1);
+
+        $departments = $departmentLearners
+            ->sortByDesc('learners_count')
+            ->take(5)
+            ->map(fn ($department) => [
+                'id' => $department->id,
+                'name' => $department->name,
+                'learners' => (int) $department->learners_count,
+                'enrollments' => (int) ($enrolmentsByDepartment[$department->id] ?? 0),
+                'avg_progress' => round((float) ($progressByDepartment[$department->id] ?? 0), 1),
+                'share' => round(($department->learners_count / $departmentTotal) * 100, 1),
+            ])
+            ->values();
+
+        // ---- Work waiting on a decision -----------------------------------
+        $pending = [
+            'enrollment_requests' => $counts['pending_requests'],
+            'module_approvals' => ModuleCompletionApproval::where('status', 'pending')->count(),
+            'lesson_approvals' => LessonCompletion::where('status', 'pending')->count(),
+            'retake_requests' => RetakeRequest::where('status', 'pending')->count(),
+        ];
+
+        $requests = EnrollmentRequest::with(['user.department', 'module'])
+            ->where('status', 'pending')
+            ->whereHas('user', $learner)
+            ->latest()
+            ->take(4)
+            ->get();
+
+        // ---- Course performance -------------------------------------------
+        $progressRollup = DB::table('module_progress')
+            ->select(
+                'training_module_id',
+                DB::raw('AVG(percentage) as average'),
+                DB::raw('SUM(CASE WHEN percentage >= 100 THEN 1 ELSE 0 END) as completed')
+            )
+            ->groupBy('training_module_id')
+            ->get()
+            ->keyBy('training_module_id');
+
+        $courses = TrainingModule::query()
+            ->with('category')
+            ->withCount([
+                'lessons',
+                'assignments as learners_count' => fn ($query) => $query->whereHas('user', $learner),
+            ])
+            ->orderByDesc('learners_count')
+            ->orderBy('title')
+            ->take(6)
+            ->get()
+            ->map(function ($course) use ($progressRollup) {
+                $rollup = $progressRollup[$course->id] ?? null;
+                $learners = (int) $course->learners_count;
+                $completed = $rollup ? (int) $rollup->completed : 0;
+
+                return [
+                    'id' => $course->id,
+                    'title' => $course->title,
+                    'category' => $course->category->name ?? 'Uncategorised',
+                    'status' => $course->status,
+                    'lessons' => (int) $course->lessons_count,
+                    'learners' => $learners,
+                    'completed' => $completed,
+                    'avg_progress' => round((float) ($rollup->average ?? 0), 1),
+                    'completion_rate' => $learners > 0
+                        ? round(min(100, ($completed / $learners) * 100), 1)
+                        : 0.0,
+                ];
+            });
+
+        // ---- Recent enrolments (with the progress row for that pair) ------
+        $recentEnrollments = AssignedModule::with(['user.department', 'module'])
+            ->whereHas('user', $learner)
+            ->latest()
+            ->take(6)
+            ->get();
+
+        $enrollmentProgress = ModuleProgress::whereIn('user_id', $recentEnrollments->pluck('user_id'))
+            ->whereIn('training_module_id', $recentEnrollments->pluck('training_module_id'))
+            ->get(['user_id', 'training_module_id', 'percentage'])
+            ->keyBy(fn ($row) => $row->user_id . '-' . $row->training_module_id);
+
+        // ---- Audit trail preview ------------------------------------------
+        $activityFeed = ActivityLog::with('user')->latest('created_at')->take(6)->get();
+
+        $dashboard = [
+            'counts' => $counts,
+            'movement' => $movement,
+            'completion' => $completion,
+            'activity' => $activity,
+            'departments' => $departments,
+            'pending' => $pending,
+            'pending_total' => array_sum($pending),
+            'requests' => $requests,
+            'courses' => $courses,
+            'recent_enrollments' => $recentEnrollments,
+            'enrollment_progress' => $enrollmentProgress,
+            'activity_feed' => $activityFeed,
         ];
 
         return view('dashboard', [

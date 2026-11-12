@@ -410,44 +410,7 @@ class UserController extends Controller
             'status' => 'pending',
         ]);
 
-        $notifier = app(\App\Services\WorkflowNotificationService::class);
-        $reviewers = $notifier->moduleInstructors($module);
-
-        foreach ($reviewers as $reviewer) {
-            $notifier->notify(
-                $reviewer,
-                'enrollment_requested',
-                "{$user->name} requested enrollment in '{$module->title}'.",
-                route('enrollment-approvals.index'),
-                [
-                    'enrollment_request_id' => $enrollmentRequest->id,
-                    'learner_id' => $user->id,
-                    'learner_name' => $user->name,
-                    'course_id' => $module->id,
-                    'course_title' => $module->title,
-                ],
-                "enrollment-request:{$enrollmentRequest->id}:submitted:{$reviewer->id}",
-            );
-        }
-
-        if ($reviewers->isEmpty()) {
-            foreach ($notifier->admins() as $admin) {
-                $notifier->notify(
-                    $admin,
-                    'enrollment_request_needs_instructor',
-                    "{$user->name} requested '{$module->title}', but the course has no instructor assigned to review it.",
-                    route('modules.show', $module),
-                    [
-                        'enrollment_request_id' => $enrollmentRequest->id,
-                        'learner_id' => $user->id,
-                        'learner_name' => $user->name,
-                        'course_id' => $module->id,
-                        'course_title' => $module->title,
-                    ],
-                    "enrollment-request:{$enrollmentRequest->id}:needs-instructor:{$admin->id}",
-                );
-            }
-        }
+        app(\App\Services\NotificationService::class)->enrollmentRequested($module, $user);
 
         return redirect()
             ->route('modules.show', $module)

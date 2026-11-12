@@ -16,12 +16,22 @@ class LessonCompletion extends Model
         'training_module_id',
         'lesson_id',
         'status',
+        'first_opened_at',
+        'submitted_at',
+        'elapsed_seconds',
+        'active_seconds',
+        'rush_flag',
+        'rush_reason',
         'rejection_reason',
         'reviewed_by',
         'reviewed_at',
     ];
 
     protected $casts = [
+        'first_opened_at' => 'datetime',
+        'submitted_at' => 'datetime',
+        'elapsed_seconds' => 'integer',
+        'active_seconds' => 'integer',
         'reviewed_at' => 'datetime',
     ];
 

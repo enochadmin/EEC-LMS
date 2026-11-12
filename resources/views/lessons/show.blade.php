@@ -96,17 +96,102 @@
                 @endif
             </div>
 
+            @php
+                $lessonQuizzes = $lesson->quizzes;
+                $allLessonQuizzesPassed = $lessonQuizzes->isEmpty()
+                    || $lessonQuizzes->every(fn ($lq) => $lq->attempts->contains('status', 'passed'));
+            @endphp
+
+            @if($lessonQuizzes->isNotEmpty())
+                <div class="bg-white shadow-sm sm:rounded-lg p-6 border border-gray-100 space-y-4">
+                    <div class="flex flex-wrap items-center justify-between gap-2 border-b border-gray-100 pb-3">
+                        <div>
+                            <h3 class="text-lg font-semibold text-gray-900">{{ __('Lesson Quiz') }}</h3>
+                            <p class="text-xs text-gray-500">
+                                {{ __('Pass the quiz below before marking this lesson as completed.') }}
+                            </p>
+                        </div>
+                        @if($allLessonQuizzesPassed)
+                            <span class="inline-flex items-center rounded-full bg-emerald-100 px-3 py-1 text-xs font-semibold text-emerald-800">
+                                {{ __('Quiz requirement met') }}
+                            </span>
+                        @else
+                            <span class="inline-flex items-center rounded-full bg-amber-100 px-3 py-1 text-xs font-semibold text-amber-800">
+                                {{ __('Required to complete lesson') }}
+                            </span>
+                        @endif
+                    </div>
+
+                    <div class="space-y-3">
+                        @foreach($lessonQuizzes as $quiz)
+                            @php
+                                $latestAttempt = $quiz->attempts->first();
+                                $passedAttempt = $quiz->attempts->firstWhere('status', 'passed');
+                            @endphp
+                            <div class="rounded-xl border border-gray-200 p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+                                <div class="min-w-0">
+                                    <div class="flex flex-wrap items-center gap-2">
+                                        <h4 class="font-semibold text-gray-900">{{ $quiz->title }}</h4>
+                                        @if($passedAttempt)
+                                            <span class="inline-flex rounded-full bg-emerald-100 px-2.5 py-0.5 text-xs font-semibold text-emerald-800">
+                                                {{ __('Passed') }} ({{ round((float) $passedAttempt->score) }}%)
+                                            </span>
+                                        @elseif($latestAttempt && $latestAttempt->status === 'pending_review')
+                                            <span class="inline-flex rounded-full bg-amber-100 px-2.5 py-0.5 text-xs font-semibold text-amber-800">
+                                                {{ __('Pending Instructor Review') }}
+                                            </span>
+                                        @elseif($latestAttempt && $latestAttempt->status === 'failed')
+                                            <span class="inline-flex rounded-full bg-red-100 px-2.5 py-0.5 text-xs font-semibold text-red-800">
+                                                {{ __('Not Passed') }} ({{ round((float) $latestAttempt->score) }}%)
+                                            </span>
+                                        @endif
+                                    </div>
+                                    <p class="mt-1 text-xs text-gray-500">
+                                        {{ $quiz->questions->count() }} {{ trans_choice('question|questions', $quiz->questions->count()) }}
+                                        · {{ __('Passing Score: :score%', ['score' => $quiz->passing_score]) }}
+                                    </p>
+                                </div>
+
+                                <div class="flex items-center gap-2.5 shrink-0">
+                                    @if(auth()->user()->hasRole('learner'))
+                                        <a href="{{ route('quizzes.take', $quiz) }}"
+                                           class="inline-flex items-center whitespace-nowrap rounded-lg px-4 py-2 text-xs font-semibold transition
+                                               {{ $passedAttempt ? 'border border-gray-300 bg-white text-gray-700 hover:bg-gray-50' : 'bg-brand-600 text-white hover:bg-brand-700 shadow-sm' }}">
+                                            {{ $passedAttempt ? __('Retake / View') : ($latestAttempt ? __('Retake Quiz') : __('Take Quiz')) }}
+                                        </a>
+                                    @endif
+                                    @can('manage quizzes')
+                                        <a href="{{ route('quizzes.edit', $quiz) }}"
+                                           class="text-xs font-medium text-gray-600 hover:text-gray-900 hover:underline whitespace-nowrap">
+                                            {{ __('Edit Quiz') }}
+                                        </a>
+                                    @endcan
+                                </div>
+                            </div>
+                        @endforeach
+                    </div>
+                </div>
+            @endif
+
             <div class="flex items-center justify-between text-sm">
                 <a href="{{ route('modules.show', $module) }}" class="text-gray-600 hover:underline">
                     {{ __('Back to module') }}
                 </a>
                 @if(auth()->check() && auth()->user()->hasRole('learner') && (!isset($completion) || !$completion || $completion->status !== 'approved'))
-                    <form action="{{ route('modules.lessons.complete', ['module' => $module, 'lesson' => $lesson]) }}" method="POST" onsubmit="return confirm('Are you sure you want to mark this lesson completed? This will request approval from your instructor.');">
-                        @csrf
-                        <button type="submit" class="ml-4 inline-flex items-center px-4 py-2 bg-green-600 text-white text-sm font-medium rounded-md hover:bg-green-500">
-                            {{ isset($completion) && $completion && $completion->status === 'rejected' ? __('Resubmit for approval') : __('Mark as completed') }}
-                        </button>
-                    </form>
+                    @if($allLessonQuizzesPassed)
+                        <form action="{{ route('modules.lessons.complete', ['module' => $module, 'lesson' => $lesson]) }}" method="POST" onsubmit="return confirm('Are you sure you want to mark this lesson completed? This will request approval from your instructor.');">
+                            @csrf
+                            <input type="hidden" name="client_active_seconds" id="client-active-seconds" value="0">
+                            <button type="submit" class="ml-4 inline-flex items-center px-4 py-2 bg-green-600 text-white text-sm font-medium rounded-md hover:bg-green-500">
+                                {{ isset($completion) && $completion && $completion->status === 'rejected' ? __('Resubmit for approval') : __('Mark as completed') }}
+                            </button>
+                        </form>
+                    @else
+                        <span class="ml-4 inline-flex items-center px-4 py-2 bg-gray-200 text-gray-500 text-sm font-medium rounded-md cursor-not-allowed"
+                              title="{{ __('Pass the lesson quiz above first') }}">
+                            {{ __('Pass Quiz to Complete Lesson') }}
+                        </span>
+                    @endif
                 @endif
                 @can('manage lessons')
                     <form action="{{ route('lessons.destroy', $lesson) }}" method="POST"

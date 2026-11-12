@@ -35,4 +35,23 @@ return [
         ],
     ],
 
+    'sso' => [
+        'auto_provision' => env('SSO_AUTO_PROVISION', false),
+    ],
+
+    'microsoft' => [
+        'enabled' => env('MICROSOFT_SSO_ENABLED', false),
+        'client_id' => env('MICROSOFT_CLIENT_ID'),
+        'client_secret' => env('MICROSOFT_CLIENT_SECRET'),
+        'redirect' => env('MICROSOFT_REDIRECT_URI', '/auth/sso/microsoft/callback'),
+        'tenant' => env('MICROSOFT_TENANT_ID', 'common'),
+    ],
+
+    'google' => [
+        'enabled' => env('GOOGLE_SSO_ENABLED', false),
+        'client_id' => env('GOOGLE_CLIENT_ID'),
+        'client_secret' => env('GOOGLE_CLIENT_SECRET'),
+        'redirect' => env('GOOGLE_REDIRECT_URI', '/auth/sso/google/callback'),
+    ],
+
 ];

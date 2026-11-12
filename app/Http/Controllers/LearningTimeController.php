@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use App\Models\AssignedModule;
 use App\Models\LearningTimeLog;
 use App\Models\Lesson;
+use App\Models\LessonTimeSession;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 
@@ -66,6 +67,10 @@ class LearningTimeController extends Controller
 
         $log->increment('seconds', (int) $data['seconds']);
         $log->touch();
+
+        if ($lessonId > 0) {
+            LessonTimeSession::recordHeartbeat($user->id, (int) $data['training_module_id'], $lessonId, (int) $data['seconds']);
+        }
 
         // Keep the "last active" marker on module progress in sync, so reports
         // can show recency even for learners who only read.

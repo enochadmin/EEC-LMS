@@ -25,70 +25,26 @@
                 <div class="p-6">
                     <x-search-form :route="route('modules.index')" placeholder="Search by title or description..." />
                     
-                    <h3 class="text-lg font-semibold text-gray-900 mb-4">{{ __('All Modules') }}</h3>
-                    <div class="overflow-x-auto">
-                        <table class="min-w-full divide-y divide-gray-200 text-sm">
-                            <thead class="bg-gray-50 text-left font-semibold text-gray-600">
-                                <tr>
-                                    <th class="px-4 py-2">{{ __('Title') }}</th>
-                                    <th class="px-4 py-2">{{ __('Category') }}</th>
-                                    <th class="px-4 py-2">{{ __('Status') }}</th>
-                                    <th class="px-4 py-2">{{ __('Lessons') }}</th>
-                                    <th class="px-4 py-2">{{ __('Quizzes') }}</th>
-                                    <th class="px-4 py-2 text-right">{{ __('Actions') }}</th>
-                                </tr>
-                            </thead>
-                            <tbody class="divide-y divide-gray-100">
-                                @forelse ($modules as $module)
-                                    <tr>
-                                        <td class="px-4 py-2">
-                                            <a href="{{ route('modules.show', $module) }}"
-                                                class="text-indigo-600 hover:underline font-medium">
-                                                {{ $module->title }}
-                                            </a>
-                                        </td>
-                                        <td class="px-4 py-2">{{ $module->category?->name ?? __('Uncategorized') }}</td>
-                                        <td class="px-4 py-2 capitalize">
-                                            <span class="inline-flex px-2 py-1 text-xs font-semibold rounded-full
-                                                    @class([
-                                                        'bg-yellow-100 text-yellow-800' => $module->status === 'draft',
-                                                        'bg-green-100 text-green-800' => $module->status === 'published',
-                                                        'bg-gray-100 text-gray-800' => $module->status === 'archived',
-                                                    ])">
-                                                {{ $module->status }}
-                                            </span>
-                                        </td>
-                                        <td class="px-4 py-2">{{ $module->lessons_count }}</td>
-                                        <td class="px-4 py-2">{{ $module->quizzes_count }}</td>
-                                        <td class="px-4 py-2">
-                                            <div class="flex items-center justify-end gap-2">
-                                                <a href="{{ route('modules.show', $module) }}"
-                                                    class="text-indigo-600 hover:underline text-sm">
-                                                    {{ __('View') }}
-                                                </a>
-                                                @can('manage modules')
-                                                    <a href="{{ route('modules.edit', $module) }}"
-                                                        class="text-gray-600 hover:underline text-sm">
-                                                        {{ __('Edit') }}
-                                                    </a>
-                                                @endcan
-                                            </div>
-                                        </td>
-                                    </tr>
-                                @empty
-                                    <tr>
-                                        <td colspan="6" class="px-4 py-4 text-center text-gray-500">
-                                            {{ __('No modules found.') }}
-                                        </td>
-                                    </tr>
-                                @endforelse
-                            </tbody>
-                        </table>
-                    </div>
+                    @if($isInstructorView)
+                        <section class="mb-8 rounded-xl border border-indigo-100 bg-indigo-50/50 p-4 sm:p-5">
+                            <div class="mb-4 flex items-start justify-between gap-3">
+                                <div><h3 class="text-lg font-semibold text-gray-900">{{ __('Modules created by you') }}</h3><p class="mt-1 text-sm text-gray-500">{{ __('You own these courses and can edit their details.') }}</p></div>
+                                <span class="rounded-full bg-indigo-100 px-3 py-1 text-xs font-semibold text-indigo-700">{{ $myModules->total() }}</span>
+                            </div>
+                            @include('modules.partials.table', ['items' => $myModules, 'canManageAllModules' => $canManageAllModules])
+                        </section>
 
-                    <div class="mt-4">
-                        {{ $modules->links() }}
-                    </div>
+                        <section class="rounded-xl border border-gray-200 p-4 sm:p-5">
+                            <div class="mb-4 flex items-start justify-between gap-3">
+                                <div><h3 class="text-lg font-semibold text-gray-900">{{ __('Available modules') }}</h3><p class="mt-1 text-sm text-gray-500">{{ $canManageAllModules ? __('Courses created by other instructors. Your instructor manager role lets you manage these courses as well.') : __('Other courses in the system. You can view these, but only their creator can edit them.') }}</p></div>
+                                <span class="rounded-full bg-gray-100 px-3 py-1 text-xs font-semibold text-gray-600">{{ $availableModules->total() }}</span>
+                            </div>
+                            @include('modules.partials.table', ['items' => $availableModules, 'canManageAllModules' => $canManageAllModules, 'showCreator' => true])
+                        </section>
+                    @else
+                        <h3 class="mb-4 text-lg font-semibold text-gray-900">{{ __('All Modules') }}</h3>
+                        @include('modules.partials.table', ['items' => $modules, 'canManageAllModules' => $canManageAllModules])
+                    @endif
                 </div>
             </div>
 

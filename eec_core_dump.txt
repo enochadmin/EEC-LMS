@@ -1,0 +1,4646 @@
+﻿
+===== \app\Console\Commands\RecalculateProgress.php =====
+<?php
+
+namespace App\Console\Commands;
+
+use App\Models\ModuleProgress;
+use App\Services\ProgressService;
+use Illuminate\Console\Command;
+use Illuminate\Support\Facades\DB;
+
+class RecalculateProgress extends Command
+{
+    protected $signature = 'lms:recalculate-progress
+                            {--module= : Only rebuild a single training module id}
+                            {--prune : Also delete progress rows whose learner is not enrolled in that module}';
+
+    protected $description = 'Rebuild module progress from approved lessons and passed quizzes';
+
+    public function handle(ProgressService $progress): int
+    {
+        if ($this->option('prune')) {
+            $orphans = DB::table('module_progress')
+                ->whereNotExists(function ($sub) {
+                    $sub->select(DB::raw(1))
+                        ->from('assigned_modules')
+                        ->whereColumn('assigned_modules.user_id', 'module_progress.user_id')
+                        ->whereColumn('assigned_modules.training_module_id', 'module_progress.training_module_id');
+                })
+                ->delete();
+
+            $this->warn("Pruned {$orphans} progress row(s) with no matching enrolment.");
+        }
+
+        if ($moduleId = $this->option('module')) {
+            $count = $progress->recalculateForModule((int) $moduleId);
+            $this->info("Recalculated {$count} learner(s) on module {$moduleId}.");
+
+            return self::SUCCESS;
+        }
+
+        $count = $progress->recalculateAll();
+        $this->info("Recalculated {$count} learner/module pair(s).");
+
+        return self::SUCCESS;
+    }
+}
+
+===== \app\Console\Commands\SendCertificateRenewalReminders.php =====
+<?php
+
+namespace App\Console\Commands;
+
+use App\Services\WorkflowReminderService;
+use Illuminate\Console\Command;
+
+class SendCertificateRenewalReminders extends Command
+{
+    protected $signature = 'lms:send-certificate-renewal-reminders';
+
+    protected $description = 'Send certificate expiry reminders and escalate expired credentials.';
+
+    public function handle(WorkflowReminderService $reminders): int
+    {
+        $sent = $reminders->sendCertificateRenewalReminders();
+        $this->info("Sent {$sent} certificate renewal reminder(s) or escalation(s).");
+
+        return self::SUCCESS;
+    }
+}
+
+
+===== \app\Console\Commands\SendTrainingReminders.php =====
+<?php
+
+namespace App\Console\Commands;
+
+use App\Services\WorkflowReminderService;
+use Illuminate\Console\Command;
+
+class SendTrainingReminders extends Command
+{
+    protected $signature = 'lms:send-training-reminders';
+
+    protected $description = 'Send learner due-date reminders and escalate overdue training.';
+
+    public function handle(WorkflowReminderService $reminders): int
+    {
+        $sent = $reminders->sendTrainingReminders();
+        $this->info("Sent {$sent} training reminder(s) or escalation(s).");
+
+        return self::SUCCESS;
+    }
+}
+
+
+===== \app\Http\Middleware\LogActivity.php =====
+<?php
+
+namespace App\Http\Middleware;
+
+use App\Models\ActivityLog;
+use Closure;
+use Illuminate\Http\Request;
+use Symfony\Component\HttpFoundation\Response;
+
+/**
+ * Records every state-changing request in activity_logs.
+ *
+ * Runs after the response so the authenticated user is available (route
+ * middleware has already executed). Read requests are ignored, as are a few
+ * noisy endpoints that would otherwise flood the log.
+ */
+class LogActivity
+{
+    protected array $except = [
+        'notifications/*',
+        'logout',
+        'livewire/*',
+        '_ignition/*',
+        'sanctum/*',
+    ];
+
+    public function handle(Request $request, Closure $next): Response
+    {
+        $response = $next($request);
+
+        if (! $this->shouldLog($request)) {
+            return $response;
+        }
+
+        $user = $request->user();
+
+        $meta = [
+            'method' => $request->method(),
+            'path' => '/' . ltrim($request->path(), '/'),
+            'route' => $request->route()?->getName(),
+            'status' => $response->getStatusCode(),
+        ];
+
+        if ($request->route()?->parameters()) {
+            $meta['parameters'] = collect($request->route()->parameters())
+                ->map(fn ($value) => is_object($value) && method_exists($value, 'getKey')
+                    ? $value->getKey()
+                    : $value)
+                ->all();
+        }
+
+        $input = $this->sanitize($request->except(['_token', '_method']));
+
+        if ($input) {
+            $meta['input'] = $input;
+        }
+
+        ActivityLog::record(
+            userId: $user?->id,
+            action: $meta['route'] ?? strtoupper($request->method()) . ' ' . $meta['path'],
+            description: $this->describe($request, $user),
+            meta: $meta,
+            ip: $request->ip(),
+        );
+
+        return $response;
+    }
+
+    protected function shouldLog(Request $request): bool
+    {
+        if ($request->isMethod('GET') || $request->isMethod('HEAD') || $request->isMethod('OPTIONS')) {
+            return false;
+        }
+
+        if ($request->routeIs('login') || $request->routeIs('password.*')) {
+            return false;
+        }
+
+        return ! $request->is(...$this->except);
+    }
+
+    protected function describe(Request $request, $user): string
+    {
+        $name = $user?->name ?? 'Guest';
+        $route = $request->route()?->getName();
+
+        return $route
+            ? "{$name} performed {$route}"
+            : "{$name} sent {$request->method()} /" . ltrim($request->path(), '/');
+    }
+
+    protected function sanitize(array $input): array
+    {
+        $blocked = ['password', 'password_confirmation', 'current_password', 'token'];
+
+        foreach ($input as $key => $value) {
+            if (in_array($key, $blocked, true)) {
+                unset($input[$key]);
+                continue;
+            }
+
+            if ($value instanceof \Illuminate\Http\UploadedFile) {
+                $input[$key] = '[file] ' . $value->getClientOriginalName();
+                continue;
+            }
+
+            if (is_array($value)) {
+                $input[$key] = $this->sanitize($value);
+            } elseif (is_string($value) && strlen($value) > 500) {
+                $input[$key] = substr($value, 0, 500) . '…';
+            }
+        }
+
+        return $input;
+    }
+}
+
+
+===== \app\Models\ActivityLog.php =====
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
+
+class ActivityLog extends Model
+{
+    public const UPDATED_AT = null;
+
+    protected $fillable = [
+        'user_id',
+        'action',
+        'method',
+        'path',
+        'subject_type',
+        'subject_id',
+        'description',
+        'meta',
+        'ip',
+        'created_at',
+    ];
+
+    protected $casts = [
+        'meta' => 'array',
+        'created_at' => 'datetime',
+    ];
+
+    public function user(): BelongsTo
+    {
+        return $this->belongsTo(User::class);
+    }
+
+    /**
+     * Write an activity entry. Used by the logging middleware and by domain
+     * events that want a human-readable description.
+     */
+    public static function record(
+        ?int $userId,
+        string $action,
+        ?string $description = null,
+        ?Model $subject = null,
+        array $meta = [],
+        ?string $ip = null,
+    ): self {
+        return static::create([
+            'user_id' => $userId,
+            'action' => $action,
+            'method' => $meta['method'] ?? 'ACTION',
+            'path' => $meta['path'] ?? '',
+            'subject_type' => $subject ? $subject::class : null,
+            'subject_id' => $subject?->getKey(),
+            'description' => $description,
+            'meta' => $meta ?: null,
+            'ip' => $ip,
+            'created_at' => now(),
+        ]);
+    }
+}
+
+
+===== \app\Models\AssignedModule.php =====
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Model;
+
+class AssignedModule extends Model
+{
+    use HasFactory;
+
+    protected $fillable = [
+        'training_module_id',
+        'user_id',
+        'assigned_by',
+        'due_date',
+        'status',
+        'cycle_number',
+    ];
+
+    protected $casts = [
+        'due_date' => 'date',
+        'cycle_number' => 'integer',
+    ];
+
+    public function module()
+    {
+        return $this->belongsTo(TrainingModule::class, 'training_module_id');
+    }
+
+    public function user()
+    {
+        return $this->belongsTo(User::class);
+    }
+
+    public function assigner()
+    {
+        return $this->belongsTo(User::class, 'assigned_by');
+    }
+}
+
+
+===== \app\Models\AssignmentDiscussion.php =====
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+
+class AssignmentDiscussion extends Model
+{
+    protected $fillable = ['course_assignment_id', 'assignment_submission_id', 'created_by', 'title', 'body', 'is_instructor_only'];
+    protected function casts(): array { return ['is_instructor_only' => 'boolean']; }
+    public function assignment() { return $this->belongsTo(CourseAssignment::class, 'course_assignment_id'); }
+    public function submission() { return $this->belongsTo(AssignmentSubmission::class, 'assignment_submission_id'); }
+    public function creator() { return $this->belongsTo(User::class, 'created_by'); }
+    public function comments() { return $this->hasMany(AssignmentDiscussionComment::class, 'discussion_id'); }
+}
+
+
+===== \app\Models\AssignmentDiscussionComment.php =====
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+
+class AssignmentDiscussionComment extends Model
+{
+    protected $fillable = ['discussion_id', 'created_by', 'parent_comment_id', 'body', 'moderated_by', 'moderated_at', 'moderation_note'];
+    protected function casts(): array { return ['moderated_at' => 'datetime']; }
+    public function discussion() { return $this->belongsTo(AssignmentDiscussion::class, 'discussion_id'); }
+    public function creator() { return $this->belongsTo(User::class, 'created_by'); }
+    public function parent() { return $this->belongsTo(self::class, 'parent_comment_id'); }
+    public function replies() { return $this->hasMany(self::class, 'parent_comment_id'); }
+    public function moderator() { return $this->belongsTo(User::class, 'moderated_by'); }
+}
+
+
+===== \app\Models\AssignmentSubmission.php =====
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+
+class AssignmentSubmission extends Model
+{
+    protected $fillable = ['course_assignment_id', 'learner_id', 'file_path', 'original_filename', 'mime_type', 'file_size', 'learner_note', 'status', 'reviewed_by', 'result', 'instructor_feedback', 'reviewed_at'];
+
+    protected function casts(): array { return ['file_size' => 'integer', 'reviewed_at' => 'datetime']; }
+    public function assignment() { return $this->belongsTo(CourseAssignment::class, 'course_assignment_id'); }
+    public function learner() { return $this->belongsTo(User::class, 'learner_id'); }
+    public function reviewer() { return $this->belongsTo(User::class, 'reviewed_by'); }
+    public function peerReviews() { return $this->hasMany(PeerReview::class); }
+    public function discussions() { return $this->hasMany(AssignmentDiscussion::class); }
+}
+
+
+===== \app\Models\Category.php =====
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Model;
+
+class Category extends Model
+{
+    use HasFactory;
+
+    protected $fillable = [
+        'name',
+        'description',
+    ];
+
+    public function modules()
+    {
+        return $this->hasMany(TrainingModule::class);
+    }
+}
+
+
+
+
+===== \app\Models\Certificate.php =====
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Model;
+
+class Certificate extends Model
+{
+    use HasFactory;
+
+    protected $fillable = [
+        'user_id',
+        'issued_by',
+        'training_module_id',
+        'certificate_number',
+        'file_path',
+        'issued_at',
+        'valid_until',
+        'cycle_number',
+    ];
+
+    protected $casts = [
+        'issued_at' => 'date',
+        'valid_until' => 'date',
+        'cycle_number' => 'integer',
+    ];
+
+    public function module()
+    {
+        return $this->belongsTo(TrainingModule::class, 'training_module_id');
+    }
+
+    public function user()
+    {
+        return $this->belongsTo(User::class);
+    }
+
+    public function issuer()
+    {
+        return $this->belongsTo(User::class, 'issued_by');
+    }
+}
+
+
+===== \app\Models\CertificateRenewal.php =====
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+
+class CertificateRenewal extends Model
+{
+    protected $fillable = [
+        'certificate_id',
+        'assigned_module_id',
+        'cycle_number',
+        'valid_until',
+        'status',
+        'progress_snapshot',
+        'enrolled_at',
+    ];
+
+    protected $casts = [
+        'cycle_number' => 'integer',
+        'valid_until' => 'date',
+        'progress_snapshot' => 'array',
+        'enrolled_at' => 'datetime',
+    ];
+
+    public function certificate()
+    {
+        return $this->belongsTo(Certificate::class);
+    }
+
+    public function assignment()
+    {
+        return $this->belongsTo(AssignedModule::class, 'assigned_module_id');
+    }
+}
+
+
+===== \app\Models\Concerns\HasMedia.php =====
+<?php
+
+namespace App\Models\Concerns;
+
+use App\Models\MediaItem;
+use Illuminate\Database\Eloquent\Relations\MorphMany;
+use Illuminate\Support\Collection;
+
+/**
+ * Shared behaviour for anything that can own several uploaded videos and
+ * documents (training modules and lessons).
+ */
+trait HasMedia
+{
+    public function media(): MorphMany
+    {
+        return $this->morphMany(MediaItem::class, 'mediable')
+            ->orderBy('position')
+            ->orderBy('id');
+    }
+
+    /**
+     * Videos in playback order — the first one is what a learner sees first.
+     */
+    public function videos(): Collection
+    {
+        return $this->media->where('kind', MediaItem::KIND_VIDEO)->values();
+    }
+
+    /**
+     * Handouts and PDFs in display order.
+     */
+    public function documents(): Collection
+    {
+        return $this->media->where('kind', MediaItem::KIND_DOCUMENT)->values();
+    }
+
+    public function hasVideos(): bool
+    {
+        return $this->videos()->isNotEmpty();
+    }
+
+    public function hasDocuments(): bool
+    {
+        return $this->documents()->isNotEmpty();
+    }
+}
+
+
+===== \app\Models\CourseAssignment.php =====
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+
+class CourseAssignment extends Model
+{
+    protected $fillable = ['training_module_id', 'created_by', 'title', 'instructions', 'attachment_path', 'attachment_name', 'due_at', 'allowed_extensions', 'peer_review_enabled', 'peer_reviews_required'];
+
+    protected function casts(): array
+    {
+        return ['due_at' => 'datetime', 'allowed_extensions' => 'array', 'peer_review_enabled' => 'boolean', 'peer_reviews_required' => 'integer'];
+    }
+
+    public function module() { return $this->belongsTo(TrainingModule::class, 'training_module_id'); }
+    public function creator() { return $this->belongsTo(User::class, 'created_by'); }
+    public function submissions() { return $this->hasMany(AssignmentSubmission::class); }
+    public function discussions() { return $this->hasMany(AssignmentDiscussion::class); }
+}
+
+
+===== \app\Models\Department.php =====
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Model;
+
+class Department extends Model
+{
+    use HasFactory;
+
+    protected $fillable = ['name', 'location', 'department_head_id'];
+
+    public function users()
+    {
+        return $this->hasMany(User::class);
+    }
+
+    public function head()
+    {
+        return $this->belongsTo(User::class, 'department_head_id');
+    }
+
+    public function courses()
+    {
+        return $this->hasMany(TrainingModule::class);
+    }
+}
+
+
+===== \app\Models\EnrollmentRequest.php =====
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Model;
+
+class EnrollmentRequest extends Model
+{
+    use HasFactory;
+
+    protected $fillable = [
+        'user_id',
+        'training_module_id',
+        'status',
+        'decided_by',
+        'decided_at',
+        'decision_reason',
+    ];
+
+    protected $casts = [
+        'decided_at' => 'datetime',
+    ];
+
+    public function user()
+    {
+        return $this->belongsTo(User::class);
+    }
+
+    public function decider()
+    {
+        return $this->belongsTo(User::class, 'decided_by');
+    }
+
+    public function module()
+    {
+        return $this->belongsTo(TrainingModule::class, 'training_module_id');
+    }
+}
+
+
+
+
+===== \app\Models\KnowledgeFile.php =====
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Model;
+
+class KnowledgeFile extends Model
+{
+    use HasFactory;
+
+    protected $fillable = [
+        'title',
+        'description',
+        'file_path',
+        'uploaded_by',
+        'department_id',
+        'training_module_id',
+    ];
+
+    public function uploader()
+    {
+        return $this->belongsTo(User::class, 'uploaded_by');
+    }
+
+    public function department()
+    {
+        return $this->belongsTo(Department::class);
+    }
+
+    public function module()
+    {
+        return $this->belongsTo(TrainingModule::class, 'training_module_id');
+    }
+}
+
+
+===== \app\Models\LearningTimeLog.php =====
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Model;
+
+class LearningTimeLog extends Model
+{
+    use HasFactory;
+
+    protected $fillable = [
+        'user_id',
+        'training_module_id',
+        'lesson_id',
+        'seconds',
+        'tracked_on',
+    ];
+
+    protected $casts = [
+        'tracked_on' => 'date',
+        'seconds' => 'integer',
+    ];
+
+    public function user()
+    {
+        return $this->belongsTo(User::class);
+    }
+
+    public function module()
+    {
+        return $this->belongsTo(TrainingModule::class, 'training_module_id');
+    }
+
+    public function lesson()
+    {
+        return $this->belongsTo(Lesson::class);
+    }
+}
+
+
+===== \app\Models\Lesson.php =====
+<?php
+
+namespace App\Models;
+
+use App\Models\Concerns\HasMedia;
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Model;
+
+class Lesson extends Model
+{
+    use HasFactory;
+    use HasMedia;
+
+    protected $fillable = [
+        'training_module_id',
+        'created_by',
+        'title',
+        'content',
+        'video_path', // For MP4 files
+        'attachment_path',
+        'pdf_file_path',
+        'youtube_link',
+        'youtube_links',
+        'order',
+        'estimated_minutes',
+    ];
+
+    public function module()
+    {
+        return $this->belongsTo(TrainingModule::class, 'training_module_id');
+    }
+
+    public function creator()
+    {
+        return $this->belongsTo(User::class, 'created_by');
+    }
+
+    /**
+     * Who may change this lesson.
+     *
+     * Admins anywhere. Otherwise the author, the course author for lessons that
+     * predate authorship tracking, and any advisor the manager put on the
+     * course. Managing the course alone is not enough — a lesson written by a
+     * colleague stays read-only.
+     */
+    public function canBeEditedBy(User $user): bool
+    {
+        if ($user->hasRole('admin')) {
+            return true;
+        }
+
+        if (! $user->hasAnyRole(['instructor', 'instructor_manager'])) {
+            return false;
+        }
+
+        if ((int) $this->created_by === (int) $user->id) {
+            return true;
+        }
+
+        $module = $this->module;
+
+        if (! $module) {
+            return false;
+        }
+
+        if ($this->created_by === null && (int) $module->created_by === (int) $user->id) {
+            return true;
+        }
+
+        return $module->advisors()->whereKey($user->id)->exists();
+    }
+
+    public function quizzes()
+    {
+        return $this->hasMany(Quiz::class);
+    }
+}
+
+
+
+===== \app\Models\LessonCompletion.php =====
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Model;
+
+class LessonCompletion extends Model
+{
+    use HasFactory;
+
+    protected $table = 'lesson_completions';
+
+    protected $fillable = [
+        'user_id',
+        'training_module_id',
+        'lesson_id',
+        'status',
+        'rejection_reason',
+        'reviewed_by',
+        'reviewed_at',
+    ];
+
+    protected $casts = [
+        'reviewed_at' => 'datetime',
+    ];
+
+    public function lesson()
+    {
+        return $this->belongsTo(Lesson::class);
+    }
+
+    public function user()
+    {
+        return $this->belongsTo(User::class);
+    }
+
+    public function module()
+    {
+        return $this->belongsTo(TrainingModule::class, 'training_module_id');
+    }
+
+    public function reviewer()
+    {
+        return $this->belongsTo(User::class, 'reviewed_by');
+    }
+}
+
+===== \app\Models\MediaItem.php =====
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\MorphTo;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
+
+/**
+ * One file belonging to a module or a lesson. A course intro can now hold any
+ * number of videos and documents, and the video player walks through them in
+ * `position` order.
+ */
+class MediaItem extends Model
+{
+    public const KIND_VIDEO = 'video';
+
+    public const KIND_DOCUMENT = 'document';
+
+    public const VIDEO_EXTENSIONS = ['mp4', 'webm'];
+
+    public const DOCUMENT_EXTENSIONS = ['pdf', 'doc', 'docx', 'ppt', 'pptx', 'xls', 'xlsx', 'txt', 'zip'];
+
+    protected $fillable = [
+        'kind',
+        'title',
+        'file_path',
+        'original_name',
+        'mime_type',
+        'size_bytes',
+        'position',
+    ];
+
+    protected $casts = [
+        'size_bytes' => 'integer',
+        'position' => 'integer',
+    ];
+
+    public function mediable(): MorphTo
+    {
+        return $this->morphTo();
+    }
+
+    public function scopeVideos($query)
+    {
+        return $query->where('kind', self::KIND_VIDEO);
+    }
+
+    public function scopeDocuments($query)
+    {
+        return $query->where('kind', self::KIND_DOCUMENT);
+    }
+
+    public function isVideo(): bool
+    {
+        return $this->kind === self::KIND_VIDEO;
+    }
+
+    public function isDocument(): bool
+    {
+        return $this->kind === self::KIND_DOCUMENT;
+    }
+
+    public function isPdf(): bool
+    {
+        return $this->extension() === 'pdf';
+    }
+
+    public function extension(): string
+    {
+        return strtolower(pathinfo($this->original_name ?: $this->file_path, PATHINFO_EXTENSION));
+    }
+
+    public function url(): ?string
+    {
+        if (! $this->file_path) {
+            return null;
+        }
+
+        // Keep the URL same-origin so local ports and reverse-proxy hosts are preserved.
+        $diskUrl = Storage::disk('public')->url($this->file_path);
+        $path = parse_url($diskUrl, PHP_URL_PATH) ?: $diskUrl;
+
+        return '/' . ltrim($path, '/');
+    }
+
+    /**
+     * Human title: what the instructor typed, else the filename without its
+     * extension, with dashes/underscores turned into spaces.
+     */
+    public function displayTitle(): string
+    {
+        if (filled($this->title)) {
+            return $this->title;
+        }
+
+        $name = $this->original_name ?: basename($this->file_path);
+        $name = pathinfo($name, PATHINFO_FILENAME);
+
+        // Files uploaded by older versions of the app were stored under a
+        // hashed name, which makes a poor title. Fall back to a neutral label
+        // the instructor can rename in the edit form.
+        if ($name === '' || preg_match('/^[A-Za-z0-9]{20,}$/', $name)) {
+            return $this->isVideo() ? __('Untitled video') : __('Untitled document');
+        }
+
+        return Str::headline(str_replace(['-', '_'], ' ', $name));
+    }
+
+    /**
+     * Plain byte formatting — the intl extension is not guaranteed to be
+     * installed on the servers this runs on, so Number::fileSize is avoided.
+     */
+    public function humanSize(): ?string
+    {
+        $bytes = (int) $this->size_bytes;
+
+        if ($bytes <= 0) {
+            return null;
+        }
+
+        if ($bytes >= 1024 * 1024 * 1024) {
+            return number_format($bytes / (1024 * 1024 * 1024), 1) . ' GB';
+        }
+
+        if ($bytes >= 1024 * 1024) {
+            return number_format($bytes / (1024 * 1024), 1) . ' MB';
+        }
+
+        if ($bytes >= 1024) {
+            return number_format($bytes / 1024) . ' KB';
+        }
+
+        return $bytes . ' B';
+    }
+}
+
+
+===== \app\Models\ModuleCompletionApproval.php =====
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Model;
+
+class ModuleCompletionApproval extends Model
+{
+    use HasFactory;
+
+    protected $fillable = [
+        'training_module_id',
+        'user_id',
+        'status',
+        'approved_by',
+        'approved_at',
+        'notes',
+    ];
+
+    protected $casts = [
+        'approved_at' => 'datetime',
+    ];
+
+    public function module()
+    {
+        return $this->belongsTo(TrainingModule::class, 'training_module_id');
+    }
+
+    public function learner()
+    {
+        return $this->belongsTo(User::class, 'user_id');
+    }
+
+    public function approver()
+    {
+        return $this->belongsTo(User::class, 'approved_by');
+    }
+}
+
+
+
+
+===== \app\Models\ModuleProgress.php =====
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Model;
+
+class ModuleProgress extends Model
+{
+    use HasFactory;
+
+    protected $table = 'module_progress';
+
+    protected $fillable = [
+        'training_module_id',
+        'user_id',
+        'completed_lessons',
+        'total_lessons',
+        'completed_quizzes',
+        'total_quizzes',
+        'lesson_percentage',
+        'quiz_percentage',
+        'percentage',
+        'last_accessed_at',
+        'first_opened_at',
+    ];
+
+    protected $casts = [
+        'last_accessed_at' => 'datetime',
+        'first_opened_at' => 'datetime',
+        'computed_at' => 'datetime',
+        'percentage' => 'float',
+        'lesson_percentage' => 'float',
+        'quiz_percentage' => 'float',
+    ];
+
+    /**
+     * Only progress rows that belong to a real enrolment (user is assigned to
+     * that module). Staff who open a module in preview can end up with a
+     * progress row of their own; counting those inflates completion rates
+     * above 100%. Every aggregate must use this scope.
+     */
+    public function scopeEnrolledOnly($query)
+    {
+        return $query->whereExists(function ($sub) {
+            $sub->select(\Illuminate\Support\Facades\DB::raw(1))
+                ->from('assigned_modules')
+                ->whereColumn('assigned_modules.user_id', 'module_progress.user_id')
+                ->whereColumn('assigned_modules.training_module_id', 'module_progress.training_module_id');
+        });
+    }
+
+    /**
+     * Completed means "all tasks done" — the cap is 100, never above it.
+     */
+    public function scopeCompleted($query)
+    {
+        return $query->where('percentage', '>=', 100);
+    }
+
+    public function module()
+
+    {
+        return $this->belongsTo(TrainingModule::class, 'training_module_id');
+    }
+
+    public function user()
+    {
+        return $this->belongsTo(User::class);
+    }
+}
+
+
+===== \app\Models\PeerReview.php =====
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+
+class PeerReview extends Model
+{
+    protected $fillable = ['assignment_submission_id', 'reviewer_id', 'status', 'feedback', 'reviewed_by_instructor', 'instructor_note', 'instructor_reviewed_at'];
+    protected function casts(): array { return ['instructor_reviewed_at' => 'datetime']; }
+    public function submission() { return $this->belongsTo(AssignmentSubmission::class, 'assignment_submission_id'); }
+    public function reviewer() { return $this->belongsTo(User::class, 'reviewer_id'); }
+    public function instructorReviewer() { return $this->belongsTo(User::class, 'reviewed_by_instructor'); }
+}
+
+
+===== \app\Models\Question.php =====
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Model;
+
+class Question extends Model
+{
+    use HasFactory;
+
+    protected $fillable = [
+        'quiz_id',
+        'question',
+        'points',
+    ];
+
+    public function quiz()
+    {
+        return $this->belongsTo(Quiz::class);
+    }
+
+    public function options()
+    {
+        return $this->hasMany(QuestionOption::class);
+    }
+}
+
+
+===== \app\Models\QuestionOption.php =====
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Model;
+
+class QuestionOption extends Model
+{
+    use HasFactory;
+
+    protected $fillable = [
+        'question_id',
+        'option_text',
+        'is_correct',
+    ];
+
+    protected $casts = [
+        'is_correct' => 'boolean',
+    ];
+
+    public function question()
+    {
+        return $this->belongsTo(Question::class);
+    }
+}
+
+
+===== \app\Models\Quiz.php =====
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Model;
+
+class Quiz extends Model
+{
+    use HasFactory;
+
+    protected $fillable = [
+        'training_module_id',
+        'lesson_id',
+        'title',
+        'passing_score',
+        'time_limit_minutes',
+        'attempts_allowed',
+        'cooldown_minutes',
+        'shuffle_questions',
+        'shuffle_options',
+    ];
+
+    protected $casts = [
+        'passing_score' => 'integer',
+        'time_limit_minutes' => 'integer',
+        'attempts_allowed' => 'integer',
+        'cooldown_minutes' => 'integer',
+        'shuffle_questions' => 'boolean',
+        'shuffle_options' => 'boolean',
+    ];
+
+    public function module()
+    {
+        return $this->belongsTo(TrainingModule::class, 'training_module_id');
+    }
+
+    public function lesson()
+    {
+        return $this->belongsTo(Lesson::class);
+    }
+
+    public function questions()
+    {
+        return $this->hasMany(Question::class);
+    }
+
+    public function attempts()
+    {
+        return $this->hasMany(QuizAttempt::class);
+    }
+
+    /**
+     * 0 means unlimited; kept as an accessor so views stay readable.
+     */
+    public function getHasTimeLimitAttribute(): bool
+    {
+        return ! empty($this->time_limit_minutes);
+    }
+}
+
+
+===== \app\Models\QuizAttempt.php =====
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Model;
+
+class QuizAttempt extends Model
+{
+    use HasFactory;
+
+    protected $fillable = [
+        'user_id',
+        'quiz_id',
+        'score',
+        'status',
+        'attempt_number',
+        'started_at',
+        'expires_at',
+        'submitted_at',
+    ];
+
+    protected $casts = [
+        'score' => 'float',
+        'attempt_number' => 'integer',
+        'started_at' => 'datetime',
+        'expires_at' => 'datetime',
+        'submitted_at' => 'datetime',
+    ];
+
+    public function user()
+    {
+        return $this->belongsTo(User::class);
+    }
+
+    public function quiz()
+    {
+        return $this->belongsTo(Quiz::class);
+    }
+
+    public function isOpen(): bool
+    {
+        return $this->submitted_at === null;
+    }
+
+    public function isExpired(): bool
+    {
+        return $this->expires_at !== null && $this->expires_at->isPast();
+    }
+}
+
+
+===== \app\Models\RetakeRequest.php =====
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Model;
+use App\Models\User;
+
+class RetakeRequest extends Model
+{
+    use HasFactory;
+
+    protected $fillable = [
+        'user_id',
+        'requestable_type',
+        'requestable_id',
+        'reason',
+        'status',
+        'decision_reason',
+        'approved_by',
+        'approved_at',
+    ];
+
+    protected $casts = [
+        'approved_at' => 'datetime',
+    ];
+
+    public function user()
+    {
+        return $this->belongsTo(User::class);
+    }
+
+    public function requestable()
+    {
+        return $this->morphTo();
+    }
+
+    public function approver()
+    {
+        return $this->belongsTo(User::class, 'approved_by');
+    }
+}
+
+
+===== \app\Models\Setting.php =====
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+
+/**
+ * Simple key/value settings store used for certificate branding:
+ * signatory name, signatory title, logo path and signature image path.
+ */
+class Setting extends Model
+{
+    protected $fillable = ['key', 'value'];
+
+    public const SIGNATORY_NAME = 'certificate.signatory_name';
+    public const SIGNATORY_TITLE = 'certificate.signatory_title';
+    public const LOGO_PATH = 'certificate.logo_path';
+    public const SIGNATURE_PATH = 'certificate.signature_path';
+
+    public static function get(string $key, ?string $default = null): ?string
+    {
+        $value = static::query()->where('key', $key)->value('value');
+
+        return ($value === null || $value === '') ? $default : $value;
+    }
+
+    public static function set(string $key, ?string $value): void
+    {
+        static::updateOrCreate(['key' => $key], ['value' => $value]);
+    }
+
+    /**
+     * Data the certificate PDF needs, with safe fallbacks.
+     */
+    public static function signatory(): array
+    {
+        return [
+            'name' => static::get(static::SIGNATORY_NAME),
+            'title' => static::get(static::SIGNATORY_TITLE),
+            'logo_path' => static::get(static::LOGO_PATH),
+            'signature_path' => static::get(static::SIGNATURE_PATH),
+        ];
+    }
+}
+
+
+===== \app\Models\TrainingModule.php =====
+<?php
+
+namespace App\Models;
+
+use App\Models\Concerns\HasMedia;
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Model;
+
+class TrainingModule extends Model
+{
+    use HasFactory;
+    use HasMedia;
+
+    protected function casts(): array
+    {
+        return ['peer_feedback_required' => 'boolean', 'assignment_submission_required' => 'boolean'];
+    }
+
+    protected $fillable = [
+        'title',
+        'category_id',
+        'department_id',
+        'description',
+        'training_topics',
+        'learning_outcomes',
+        'methodology',
+        'target_audience',
+        'modality',
+        'start_date_description',
+        'difficulty_level',
+        'certificate_description',
+        'provider_name',
+        'duration_minutes',
+        'created_by',
+        'status',
+        'course_type',
+        'pdf_file_path',
+        'video_file_path',
+        'youtube_link',
+        'peer_feedback_required',
+        'assignment_submission_required',
+    ];
+
+    public function category()
+    {
+        return $this->belongsTo(Category::class);
+    }
+
+    public function department()
+    {
+        return $this->belongsTo(Department::class);
+    }
+
+    public function lessons()
+    {
+        return $this->hasMany(Lesson::class)->orderBy('order');
+    }
+
+    public function quizzes()
+    {
+        return $this->hasMany(Quiz::class);
+    }
+
+    public function assignments()
+    {
+        return $this->hasMany(AssignedModule::class);
+    }
+
+    public function courseAssignments()
+    {
+        return $this->hasMany(CourseAssignment::class);
+    }
+
+    public function creator()
+    {
+        return $this->belongsTo(User::class, 'created_by');
+    }
+
+    /**
+     * Courses that must be completed before a learner may enrol in this one.
+     */
+    public function prerequisites()
+    {
+        return $this->belongsToMany(
+            TrainingModule::class,
+            'module_prerequisites',
+            'training_module_id',
+            'prerequisite_module_id'
+        )->withTimestamps();
+    }
+
+    public function dependents()
+    {
+        return $this->belongsToMany(
+            TrainingModule::class,
+            'module_prerequisites',
+            'prerequisite_module_id',
+            'training_module_id'
+        )->withTimestamps();
+    }
+
+    public function hasPrerequisites(): bool
+    {
+        return $this->prerequisites()->exists();
+    }
+
+    /**
+     * Instructors a learner can turn to for this course. Any number per module;
+     * `assigned_by` records who put them there (self, or an instructor manager).
+     */
+    public function advisors()
+    {
+        return $this->belongsToMany(User::class, 'module_advisors')
+            ->withPivot('assigned_by')
+            ->withTimestamps();
+    }
+
+    /**
+     * The department a report should attribute this course to: its own
+     * department, falling back to the creator's for older courses.
+     */
+    public function getReportingDepartmentAttribute(): ?Department
+    {
+        return $this->department ?? $this->creator?->department;
+    }
+}
+
+
+===== \app\Models\User.php =====
+<?php
+
+namespace App\Models;
+
+// use Illuminate\Contracts\Auth\MustVerifyEmail;
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Foundation\Auth\User as Authenticatable;
+use Illuminate\Notifications\Notifiable;
+use Spatie\Permission\Traits\HasRoles;
+
+class User extends Authenticatable
+{
+    /** @use HasFactory<\Database\Factories\UserFactory> */
+    use HasFactory, Notifiable, HasRoles;
+
+    /**
+     * The attributes that are mass assignable.
+     *
+     * @var list<string>
+     */
+    protected $fillable = [
+        'employee_id',
+        'first_name',
+        'last_name',
+        'name',
+        'email',
+        'password',
+        'department_id',
+        'job_title',
+        'phone',
+        'office_location',
+        'employment_type',
+        'hire_date',
+        'manager_id',
+        'signature_path',
+    ];
+
+    /**
+     * The attributes that should be hidden for serialization.
+     *
+     * @var list<string>
+     */
+    protected $hidden = [
+        'password',
+        'remember_token',
+    ];
+
+    /**
+     * Get the attributes that should be cast.
+     *
+     * @return array<string, string>
+     */
+    protected function casts(): array
+    {
+        return [
+            'email_verified_at' => 'datetime',
+            'password' => 'hashed',
+            'hire_date' => 'date',
+        ];
+    }
+
+    public function assignedModules(){ return $this->hasMany(AssignedModule::class); }
+    public function assignmentSubmissions(){ return $this->hasMany(AssignmentSubmission::class, 'learner_id'); }
+    public function peerReviews(){ return $this->hasMany(PeerReview::class, 'reviewer_id'); }
+    public function assignmentDiscussions(){ return $this->hasMany(AssignmentDiscussion::class, 'created_by'); }
+    public function department(){ return $this->belongsTo(Department::class); }
+    public function manager(){ return $this->belongsTo(User::class, 'manager_id'); }
+    public function directReports(){ return $this->hasMany(User::class, 'manager_id'); }
+    public function advisedModules(){ return $this->belongsToMany(TrainingModule::class, 'module_advisors')->withPivot('assigned_by')->withTimestamps(); }
+    public function progress(){ return $this->hasMany(ModuleProgress::class); }
+    public function certificates(){ return $this->hasMany(Certificate::class); }
+    public function knowledgeFiles(){ return $this->hasMany(KnowledgeFile::class); }
+    public function createdModules(){ return $this->hasMany(TrainingModule::class, 'created_by'); }
+    public function createdLessons(){ return $this->hasMany(Lesson::class, 'created_by'); }
+    public function createdQuizzes(){ return $this->hasMany(Quiz::class, 'created_by'); }
+    public function createdQuestions(){ return $this->hasMany(Question::class, 'created_by'); }
+    public function createdQuestionOptions(){ return $this->hasMany(QuestionOption::class, 'created_by'); }
+    public function createdUserAnswers(){ return $this->hasMany(UserAnswer::class, 'created_by'); }
+    public function createdCertificates(){ return $this->hasMany(Certificate::class, 'created_by'); }
+    public function createdKnowledgeFiles(){ return $this->hasMany(KnowledgeFile::class, 'created_by'); }
+    
+    /**
+     * Get the user role mappings (custom table)
+     */
+    public function userHasRoles()
+    {
+        return $this->hasMany(UserHasRole::class);
+    }
+
+    /**
+     * Generate the next incremental employee ID in the format E00001, E00002, ...
+     */
+    public static function generateEmployeeId(): string
+    {
+        // Get the highest existing numeric part from IDs that follow the E00001 pattern
+        $lastId = static::whereNotNull('employee_id')
+            ->where('employee_id', 'like', 'E%')
+            ->orderBy('employee_id', 'desc')
+            ->value('employee_id');
+
+        $nextNumber = 1;
+
+        if ($lastId) {
+            $numericPart = (int) preg_replace('/\D/', '', $lastId);
+            $nextNumber = $numericPart + 1;
+        }
+
+        return 'E' . str_pad((string) $nextNumber, 5, '0', STR_PAD_LEFT);
+    }
+}
+
+
+===== \app\Models\UserAnswer.php =====
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Model;
+
+class UserAnswer extends Model
+{
+    use HasFactory;
+
+    protected $fillable = [
+        'user_id',
+        'question_id',
+        'selected_option_id',
+        'text_answer',
+        'points_awarded',
+        'is_graded',
+    ];
+
+    protected $casts = [
+        'is_graded' => 'boolean',
+        'points_awarded' => 'integer',
+    ];
+
+    public function user()
+    {
+        return $this->belongsTo(User::class);
+    }
+
+    public function question()
+    {
+        return $this->belongsTo(Question::class);
+    }
+
+    public function selectedOption()
+    {
+        return $this->belongsTo(QuestionOption::class, 'selected_option_id');
+    }
+}
+
+
+===== \app\Models\UserHasRole.php =====
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Model;
+use Spatie\Permission\Models\Role;
+
+class UserHasRole extends Model
+{
+    use HasFactory;
+
+    protected $table = 'user_has_role';
+
+    protected $fillable = [
+        'user_id',
+        'role_id',
+    ];
+
+    /**
+     * Get the user that owns this role assignment.
+     */
+    public function user()
+    {
+        return $this->belongsTo(User::class);
+    }
+
+    /**
+     * Get the role assigned to the user.
+     */
+    public function role()
+    {
+        return $this->belongsTo(Role::class);
+    }
+}
+
+
+===== \app\Notifications\LessonApprovedNotification.php =====
+<?php
+
+namespace App\Notifications;
+
+use App\Models\LessonCompletion;
+use Illuminate\Bus\Queueable;
+use Illuminate\Notifications\Notification;
+
+class LessonApprovedNotification extends Notification
+{
+    use Queueable;
+
+    protected $completion;
+
+    public function __construct(LessonCompletion $completion)
+    {
+        $this->completion = $completion;
+    }
+
+    public function via($notifiable)
+    {
+        return ['database'];
+    }
+
+    public function toArray($notifiable)
+    {
+        return [
+            'message' => "Your lesson completion for '{$this->completion->lesson->title}' has been approved",
+            'lesson_id' => $this->completion->lesson_id,
+            'module_id' => $this->completion->training_module_id,
+            'lesson_title' => $this->completion->lesson->title,
+            'module_title' => $this->completion->module->title,
+            'type' => 'lesson_approved',
+            'url' => route('modules.lessons.show', [$this->completion->module, $this->completion->lesson]),
+        ];
+    }
+}
+
+
+===== \app\Notifications\ModuleCompletedNotification.php =====
+<?php
+
+namespace App\Notifications;
+
+use App\Models\TrainingModule;
+use App\Models\User;
+use Illuminate\Bus\Queueable;
+use Illuminate\Notifications\Notification;
+
+class ModuleCompletedNotification extends Notification
+{
+    use Queueable;
+
+    protected $module;
+    protected $learner;
+
+    public function __construct(TrainingModule $module, User $learner)
+    {
+        $this->module = $module;
+        $this->learner = $learner;
+    }
+
+    public function via($notifiable)
+    {
+        return ['database'];
+    }
+
+    public function toArray($notifiable)
+    {
+        return [
+            'message' => "{$this->learner->name} has completed the module '{$this->module->title}'",
+            'module_id' => $this->module->id,
+            'learner_id' => $this->learner->id,
+            'learner_name' => $this->learner->name,
+            'module_title' => $this->module->title,
+            'type' => 'module_completed',
+            'url' => route('modules.show', $this->module),
+        ];
+    }
+}
+
+
+===== \app\Notifications\WorkflowNotification.php =====
+<?php
+
+namespace App\Notifications;
+
+use Illuminate\Bus\Queueable;
+use Illuminate\Notifications\Messages\MailMessage;
+use Illuminate\Notifications\Notification;
+
+/**
+ * Generic in-app notification for workflow events.
+ *
+ * Uses the same payload shape as the dedicated notification classes
+ * (`type`, `message`, optional `url`) so the bell, the notifications page and
+ * future activity logging all read it the same way.
+ */
+class WorkflowNotification extends Notification
+{
+    use Queueable;
+
+    public function __construct(
+        public string $type,
+        public string $message,
+        public ?string $url = null,
+        public array $meta = [],
+        public bool $sendMail = false,
+    ) {
+    }
+
+    public function via(object $notifiable): array
+    {
+        return $this->sendMail ? ['database', 'mail'] : ['database'];
+    }
+
+    public function toArray(object $notifiable): array
+    {
+        return array_merge([
+            'type' => $this->type,
+            'message' => $this->message,
+            'url' => $this->url,
+        ], $this->meta);
+    }
+
+    public function toMail(object $notifiable): MailMessage
+    {
+        $subject = str($this->type)->replace('_', ' ')->title()->toString();
+        $mail = (new MailMessage())->subject($subject)->greeting('Hello ' . ($notifiable->name ?? ''));
+        $mail->line($this->message);
+
+        if ($this->url) {
+            $mail->action('Open in LMS', $this->url);
+        }
+
+        return $mail->line('This is an automated learning platform notification.');
+    }
+}
+
+
+===== \app\Providers\AppServiceProvider.php =====
+<?php
+
+namespace App\Providers;
+
+use Illuminate\Support\ServiceProvider;
+
+class AppServiceProvider extends ServiceProvider
+{
+    /**
+     * Register any application services.
+     */
+    public function register(): void
+    {
+        //
+    }
+
+    /**
+     * Bootstrap any application services.
+     */
+    public function boot(): void
+    {
+        //
+    }
+}
+
+
+===== \app\Services\CertificateService.php =====
+<?php
+
+namespace App\Services;
+
+use App\Models\Certificate;
+use App\Models\AssignedModule;
+use App\Models\TrainingModule;
+use App\Models\User;
+use Barryvdh\DomPDF\Facade\Pdf;
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Storage;
+
+/**
+ * Issues module certificates: sequential numbering, PDF generation, notification.
+ *
+ * Numbering is EEC-<year>-<sequence>, e.g. EEC-2026-0001. The sequence restarts
+ * each calendar year and is derived from the certificates already issued for
+ * that year.
+ */
+class CertificateService
+{
+    public const PREFIX = 'EEC';
+
+    /**
+     * Issue a certificate for a learner/module pair. Returns the existing record
+     * when one is already present.
+     */
+    public function issue(
+        User $user,
+        TrainingModule $module,
+        ?int $issuedBy = null,
+        ?Carbon $validUntil = null,
+    ): Certificate {
+        $cycleNumber = (int) (AssignedModule::where('user_id', $user->id)
+            ->where('training_module_id', $module->id)
+            ->value('cycle_number') ?? 1);
+
+        $existing = Certificate::where('user_id', $user->id)
+            ->where('training_module_id', $module->id)
+            ->where('cycle_number', $cycleNumber)
+            ->first();
+
+        if ($existing) {
+            return $existing;
+        }
+
+        $certificate = Certificate::create([
+            'user_id' => $user->id,
+            'issued_by' => $issuedBy,
+            'training_module_id' => $module->id,
+            'certificate_number' => $this->nextNumber(),
+            'file_path' => 'certificates/' . uniqid('cert-', true) . '.pdf',
+            'issued_at' => now(),
+            'valid_until' => $validUntil,
+            'cycle_number' => $cycleNumber,
+        ]);
+
+        $this->generatePdf($certificate);
+
+        app(NotificationService::class)->certificateIssued($certificate);
+
+        return $certificate;
+    }
+
+    /**
+     * Next number in the current year's sequence, e.g. EEC-2026-0001.
+     */
+    public function nextNumber(?int $year = null): string
+    {
+        $year = $year ?? (int) now()->year;
+        $prefix = self::PREFIX . '-' . $year . '-';
+
+        $last = Certificate::where('certificate_number', 'like', $prefix . '%')
+            ->orderByDesc('certificate_number')
+            ->value('certificate_number');
+
+        $next = 1;
+
+        if ($last) {
+            $next = ((int) substr($last, strlen($prefix))) + 1;
+        }
+
+        do {
+            $candidate = $prefix . str_pad((string) $next, 4, '0', STR_PAD_LEFT);
+            $taken = Certificate::where('certificate_number', $candidate)->exists();
+            $next++;
+        } while ($taken);
+
+        return $candidate;
+    }
+
+    public function generatePdf(Certificate $certificate): void
+    {
+        $certificate->loadMissing(['user', 'module', 'issuer']);
+
+        // The issuing instructor's own signature wins; otherwise use the
+        // default configured by the admin.
+        $signatory = \App\Models\Setting::signatory();
+
+        if ($certificate->issuer?->signature_path) {
+            $signatory['signature_path'] = $certificate->issuer->signature_path;
+        }
+
+        $signatory['name'] = $signatory['name'] ?: $certificate->issuer?->name;
+
+        $pdf = Pdf::loadView('certificates.pdf', [
+            'certificate' => $certificate,
+            'signatory' => $signatory,
+        ]);
+        $pdf->setPaper('a4', 'landscape');
+
+        if (! Storage::disk('public')->exists('certificates')) {
+            Storage::disk('public')->makeDirectory('certificates');
+        }
+
+        Storage::disk('public')->put($certificate->file_path, $pdf->output());
+    }
+}
+
+
+===== \app\Services\DashboardAnalyticsService.php =====
+<?php
+
+namespace App\Services;
+
+use App\Models\AssignedModule;
+use App\Models\LessonCompletion;
+use App\Models\ModuleProgress;
+use App\Models\QuizAttempt;
+use App\Models\TrainingModule;
+use App\Models\User;
+use Illuminate\Support\Collection;
+
+/**
+ * Role-scoped numbers behind the dashboard charts and gauges.
+ *
+ * The admin dashboard aggregates institute-wide; an instructor only counts the
+ * courses they manage (created, advise, or enrolled into) and a learner only
+ * their own rows. Keeping the scoping here means the three dashboards share one
+ * chart shape instead of re-implementing the same grouping three times.
+ */
+class DashboardAnalyticsService
+{
+    /** Months of history the charts plot. */
+    private const MONTHS = 12;
+
+    /** Share of enrolments that must finish for the target to be met. */
+    private const TARGET = 80;
+
+    public function __construct(private InstructorInsightsService $insights)
+    {
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function forLearner(User $user): array
+    {
+        $moduleIds = AssignedModule::where('user_id', $user->id)
+            ->pluck('training_module_id')
+            ->unique()
+            ->values()
+            ->all();
+
+        $window = $this->window();
+
+        $lessons = $this->bucket(
+            LessonCompletion::query()
+                ->where('status', 'approved')
+                ->where('user_id', $user->id)
+                ->where('created_at', '>=', $window['start'])
+                ->get(['created_at']),
+            $window['keys']
+        );
+
+        $attempts = $this->bucket(
+            QuizAttempt::query()
+                ->where('user_id', $user->id)
+                ->whereNotNull('submitted_at')
+                ->where('created_at', '>=', $window['start'])
+                ->get(['created_at']),
+            $window['keys']
+        );
+
+        return [
+            'series' => [
+                'labels' => $window['labels'],
+                'periods' => $window['periods'],
+                'primary' => $lessons,
+                'secondary' => $attempts,
+                'primary_label' => __('Lessons completed'),
+                'secondary_label' => __('Quizzes taken'),
+            ],
+            'gauge' => $this->completion($moduleIds, $user->id),
+            'due_soon' => $this->openAssignments($user)
+                ->whereBetween('due_date', [now()->toDateString(), now()->addDays(14)->toDateString()])
+                ->count(),
+            'new_this_month' => AssignedModule::query()
+                ->where('user_id', $user->id)
+                ->where('created_at', '>=', now()->startOfMonth())
+                ->count(),
+            'certificates_this_month' => $user->certificates()
+                ->where('issued_at', '>=', now()->startOfMonth()->toDateString())
+                ->count(),
+            'upcoming' => $this->openAssignments($user)
+                ->with('module:id,title')
+                ->orderBy('due_date')
+                ->take(4)
+                ->get(),
+            'recommended' => $this->recommended($moduleIds),
+        ];
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function forInstructor(User $user): array
+    {
+        $moduleIds = $this->insights->managedModuleIds($user);
+        $window = $this->window();
+
+        $enrolments = $this->bucket(
+            AssignedModule::query()
+                ->whereIn('training_module_id', $moduleIds)
+                ->where('created_at', '>=', $window['start'])
+                ->get(['created_at']),
+            $window['keys']
+        );
+
+        $lessons = $this->bucket(
+            LessonCompletion::query()
+                ->where('status', 'approved')
+                ->whereIn('training_module_id', $moduleIds)
+                ->where('created_at', '>=', $window['start'])
+                ->get(['created_at']),
+            $window['keys']
+        );
+
+        return [
+            'series' => [
+                'labels' => $window['labels'],
+                'periods' => $window['periods'],
+                'primary' => $enrolments,
+                'secondary' => $lessons,
+                'primary_label' => __('Enrolments'),
+                'secondary_label' => __('Lesson completions'),
+            ],
+            'gauge' => $this->completion($moduleIds),
+            'new_courses_this_month' => TrainingModule::query()
+                ->whereIn('id', $moduleIds)
+                ->where('created_at', '>=', now()->startOfMonth())
+                ->count(),
+            'new_learners_this_month' => AssignedModule::query()
+                ->whereIn('training_module_id', $moduleIds)
+                ->where('created_at', '>=', now()->startOfMonth())
+                ->distinct('user_id')
+                ->count('user_id'),
+        ];
+    }
+
+    /**
+     * Enrolments still worth chasing: a due date, a status that is not
+     * completed, and no progress row that already sits at 100%. The status
+     * column can lag behind the progress row, which used to make finished
+     * courses show up as "due soon".
+     */
+    private function openAssignments(User $user): \Illuminate\Database\Eloquent\Builder
+    {
+        return AssignedModule::query()
+            ->where('user_id', $user->id)
+            ->where('status', '!=', 'completed')
+            ->whereNotNull('due_date')
+            ->whereNotExists(function ($query) use ($user) {
+                $query->select(\Illuminate\Support\Facades\DB::raw(1))
+                    ->from('module_progress')
+                    ->whereColumn('module_progress.training_module_id', 'assigned_modules.training_module_id')
+                    ->where('module_progress.user_id', $user->id)
+                    ->where('module_progress.percentage', '>=', 100);
+            });
+    }
+
+    /**
+     * Completion split for a set of courses, optionally for one learner.
+     *
+     * @param  array<int, int>|null  $moduleIds  null means every course.
+     * @return array<string, int|float>
+     */
+    private function completion(?array $moduleIds, ?int $userId = null): array
+    {
+        $base = ModuleProgress::query()
+            ->enrolledOnly()
+            ->when($moduleIds !== null, fn ($query) => $query->whereIn('training_module_id', $moduleIds))
+            ->when($userId !== null, fn ($query) => $query->where('user_id', $userId));
+
+        $total = (clone $base)->count();
+        $completed = (clone $base)->where('percentage', '>=', 100)->count();
+        $inProgress = (clone $base)
+            ->where('percentage', '>', 0)
+            ->where('percentage', '<', 100)
+            ->count();
+        $average = (float) ((clone $base)->avg('percentage') ?? 0);
+
+        return [
+            'target' => self::TARGET,
+            'total' => $total,
+            'completed' => $completed,
+            'in_progress' => $inProgress,
+            'not_started' => max($total - $completed - $inProgress, 0),
+            'avg_progress' => round($average, 1),
+            'rate' => $total > 0 ? round(($completed / $total) * 100, 1) : 0.0,
+        ];
+    }
+
+    /**
+     * Published courses the learner is not enrolled in yet.
+     *
+     * @param  array<int, int>  $excludeIds
+     * @return Collection<int, TrainingModule>
+     */
+    private function recommended(array $excludeIds, int $limit = 3): Collection
+    {
+        return TrainingModule::query()
+            ->with('category')
+            ->withCount('assignments as learners_count')
+            ->where('status', 'published')
+            ->when($excludeIds !== [], fn ($query) => $query->whereNotIn('id', $excludeIds))
+            ->orderByDesc('learners_count')
+            ->orderBy('title')
+            ->take($limit)
+            ->get();
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function window(): array
+    {
+        $months = collect(range(self::MONTHS - 1, 0))
+            ->map(fn (int $offset) => now()->startOfMonth()->subMonthsNoOverflow($offset));
+
+        return [
+            'start' => $months->first(),
+            'keys' => $months->map(fn ($month) => $month->format('Y-m'))->all(),
+            'labels' => $months->map(fn ($month) => $month->format('M'))->all(),
+            'periods' => $months->map(fn ($month) => $month->format('M Y'))->all(),
+        ];
+    }
+
+    /**
+     * @param  array<int, string>  $keys
+     * @return array<int, int>
+     */
+    private function bucket(Collection $rows, array $keys): array
+    {
+        $counts = $rows
+            ->groupBy(fn ($row) => optional($row->created_at)->format('Y-m'))
+            ->map(fn (Collection $group) => $group->count());
+
+        return array_map(fn (string $key) => (int) ($counts[$key] ?? 0), $keys);
+    }
+}
+
+===== \app\Services\InstructorInsightsService.php =====
+<?php
+
+namespace App\Services;
+
+use App\Models\Certificate;
+use App\Models\LessonCompletion;
+use App\Models\ModuleCompletionApproval;
+use App\Models\ModuleProgress;
+use App\Models\TrainingModule;
+use App\Models\User;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
+
+/**
+ * Everything an instructor needs to see about the courses they are responsible
+ * for: the courses themselves (created by them, courses they advise, or courses
+ * they have enrolled learners into), how each one is doing, who the top
+ * performer is, where attention is needed and what to do next.
+ *
+ * Completion comes from module_progress restricted to real enrolments — the
+ * same number the learner sees — so a course can never look better here than it
+ * does to the people taking it.
+ */
+class InstructorInsightsService
+{
+    public const HEALTH_DOING_WELL = 'doing_well';
+
+    public const HEALTH_STEADY = 'steady';
+
+    public const HEALTH_ATTENTION = 'attention';
+
+    public const HEALTH_IDLE = 'idle';
+
+    /**
+     * Courses this instructor owns, advises, or has enrolled learners into.
+     */
+    public function managedModules(User $instructor): Collection
+    {
+        return TrainingModule::query()
+            ->where(fn (Builder $query) => $this->scopeToInstructor($query, $instructor))
+            ->with('category')
+            ->withCount(['assignments', 'lessons', 'quizzes'])
+            ->orderBy('title')
+            ->get();
+    }
+
+    /**
+     * @return array<int, int>
+     */
+    public function managedModuleIds(User $instructor): array
+    {
+        return TrainingModule::query()
+            ->where(fn (Builder $query) => $this->scopeToInstructor($query, $instructor))
+            ->pluck('id')
+            ->map(fn ($id) => (int) $id)
+            ->all();
+    }
+
+    protected function scopeToInstructor(Builder $query, User $instructor): void
+    {
+        $query->where('created_by', $instructor->id)
+            ->orWhereHas('advisors', fn (Builder $advisors) => $advisors->whereKey($instructor->id))
+            ->orWhereHas('assignments', fn (Builder $assignments) => $assignments->where('assigned_by', $instructor->id));
+    }
+
+    /**
+     * One row per course: who is enrolled, how far they got, what is waiting
+     * for review, and a plain-language health verdict.
+     *
+     * @return Collection<int, array<string, mixed>>
+     */
+    public function courseStats(Collection $modules): Collection
+    {
+        if ($modules->isEmpty()) {
+            return collect();
+        }
+
+        $moduleIds = $modules->pluck('id')->all();
+
+        $progress = ModuleProgress::query()
+            ->enrolledOnly()
+            ->whereIn('training_module_id', $moduleIds)
+            ->selectRaw('training_module_id')
+            ->selectRaw('AVG(percentage) as avg_progress')
+            ->selectRaw('COUNT(*) as tracked')
+            ->selectRaw('COUNT(CASE WHEN percentage >= 100 THEN 1 END) as completed')
+            ->selectRaw('COUNT(CASE WHEN percentage > 0 AND percentage < 100 THEN 1 END) as in_progress')
+            ->groupBy('training_module_id')
+            ->get()
+            ->keyBy('training_module_id');
+
+        $lessonReviews = LessonCompletion::query()
+            ->whereIn('training_module_id', $moduleIds)
+            ->where('status', 'pending')
+            ->selectRaw('training_module_id, COUNT(*) as total')
+            ->groupBy('training_module_id')
+            ->pluck('total', 'training_module_id');
+
+        $completionReviews = ModuleCompletionApproval::query()
+            ->whereIn('training_module_id', $moduleIds)
+            ->where('status', 'pending')
+            ->selectRaw('training_module_id, COUNT(*) as total')
+            ->groupBy('training_module_id')
+            ->pluck('total', 'training_module_id');
+
+        // Best score per learner per quiz: a failed retry should not drag a
+        // course's quiz average below the learner's real level.
+        $quizBest = DB::table('quiz_attempts')
+            ->join('quizzes', 'quizzes.id', '=', 'quiz_attempts.quiz_id')
+            ->whereIn('quizzes.training_module_id', $moduleIds)
+            ->selectRaw('quizzes.training_module_id as module_id')
+            ->selectRaw('quiz_attempts.user_id')
+            ->selectRaw('MAX(quiz_attempts.score) as best_score')
+            ->groupBy('quizzes.training_module_id', 'quiz_attempts.user_id')
+            ->get();
+
+        return $modules->map(function (TrainingModule $module) use ($progress, $lessonReviews, $completionReviews, $quizBest) {
+            $row = $progress->get($module->id);
+
+            $learners = (int) $module->assignments_count;
+            $completed = (int) ($row->completed ?? 0);
+            $avgProgress = round((float) ($row->avg_progress ?? 0), 1);
+            $lessonPending = (int) ($lessonReviews[$module->id] ?? 0);
+            $completionPending = (int) ($completionReviews[$module->id] ?? 0);
+            $pendingReviews = $lessonPending + $completionPending;
+            $completionRate = $learners > 0 ? round(min(100, ($completed / $learners) * 100), 1) : 0.0;
+
+            $moduleQuizScores = $quizBest->where('module_id', $module->id)->pluck('best_score');
+            $avgQuiz = $moduleQuizScores->isNotEmpty() ? round((float) $moduleQuizScores->avg(), 1) : null;
+
+            [$health, $reason] = $this->verdict($module, $learners, $completionRate, $pendingReviews);
+
+            return [
+                'module' => $module,
+                'learners' => $learners,
+                'completed' => $completed,
+                'in_progress' => (int) ($row->in_progress ?? 0),
+                'avg_progress' => $avgProgress,
+                'completion_rate' => $completionRate,
+                'avg_quiz' => $avgQuiz,
+                'pending_lessons' => $lessonPending,
+                'pending_completions' => $completionPending,
+                'pending_reviews' => $pendingReviews,
+                'health' => $health,
+                'reason' => $reason,
+            ];
+        })->values();
+    }
+
+    /**
+     * @return array{0: string, 1: ?string}
+     */
+    protected function verdict(TrainingModule $module, int $learners, float $completionRate, int $pendingReviews): array
+    {
+        if ($learners === 0) {
+            return [self::HEALTH_IDLE, __('No learners assigned yet')];
+        }
+
+        if ($pendingReviews > 0) {
+            return [self::HEALTH_ATTENTION, trans_choice(
+                ':count submission is waiting for your review|:count submissions are waiting for your review',
+                $pendingReviews,
+                ['count' => $pendingReviews]
+            )];
+        }
+
+        if ($module->status !== 'published') {
+            return [self::HEALTH_ATTENTION, __('Still :status while :count learners are enrolled', [
+                'status' => $module->status,
+                'count' => $learners,
+            ])];
+        }
+
+        if ($completionRate < 25) {
+            return [self::HEALTH_ATTENTION, __('Only :rate% of learners have finished', ['rate' => $completionRate])];
+        }
+
+        if ($completionRate >= 60) {
+            return [self::HEALTH_DOING_WELL, __(':rate% completion', ['rate' => $completionRate])];
+        }
+
+        return [self::HEALTH_STEADY, __(':rate% completion', ['rate' => $completionRate])];
+    }
+
+    /**
+     * The learner doing best across the instructor's courses: 70% weight on how
+     * far through the material they are, 30% on their best quiz scores.
+     *
+     * @return array<string, mixed>|null
+     */
+    public function topPerformer(Collection $modules): ?array
+    {
+        if ($modules->isEmpty()) {
+            return null;
+        }
+
+        $moduleIds = $modules->pluck('id')->all();
+
+        $progressRows = ModuleProgress::query()
+            ->enrolledOnly()
+            ->whereIn('training_module_id', $moduleIds)
+            ->get(['user_id', 'training_module_id', 'percentage']);
+
+        if ($progressRows->isEmpty()) {
+            return null;
+        }
+
+        $quizBest = DB::table('quiz_attempts')
+            ->join('quizzes', 'quizzes.id', '=', 'quiz_attempts.quiz_id')
+            ->whereIn('quizzes.training_module_id', $moduleIds)
+            ->selectRaw('quiz_attempts.user_id')
+            ->selectRaw('MAX(quiz_attempts.score) as best_score')
+            ->groupBy('quiz_attempts.user_id')
+            ->get();
+
+        $ranked = $progressRows->groupBy('user_id')->map(function (Collection $rows, $userId) use ($quizBest) {
+            $avgProgress = (float) $rows->avg('percentage');
+            $scores = $quizBest->where('user_id', $userId)->pluck('best_score');
+            $avgQuiz = $scores->isNotEmpty() ? (float) $scores->avg() : null;
+
+            // Without quiz data, progress alone decides the ranking.
+            $score = $avgProgress * 0.7 + ($avgQuiz ?? $avgProgress) * 0.3;
+
+            return [
+                'user_id' => (int) $userId,
+                'avg_progress' => round($avgProgress, 1),
+                'avg_quiz' => $avgQuiz !== null ? round($avgQuiz, 1) : null,
+                'courses' => $rows->count(),
+                'completed' => $rows->where('percentage', '>=', 100)->count(),
+                'score' => round($score, 1),
+                'best_module_id' => (int) $rows->sortByDesc('percentage')->first()->training_module_id,
+            ];
+        })->sortByDesc('score')->values();
+
+        $best = $ranked->first();
+        $learner = User::find($best['user_id']);
+        $module = $modules->firstWhere('id', $best['best_module_id']);
+
+        if (! $learner || ! $module) {
+            return null;
+        }
+
+        return $best + [
+            'user' => $learner,
+            'module' => $module,
+        ];
+    }
+
+    /**
+     * Concrete next steps, most urgent first. Each one links to the screen that
+     * fixes it, so the instructor can act instead of only reading a number.
+     *
+     * @return array<int, array{tone: string, text: string, url: ?string, label: ?string}>
+     */
+    public function recommendations(Collection $courses): array
+    {
+        $tips = [];
+
+        $pendingLessons = (int) $courses->sum('pending_lessons');
+
+        if ($pendingLessons > 0) {
+            $tips[] = [
+                'tone' => 'action',
+                'text' => trans_choice(
+                    ':count lesson submission is waiting for your review.|:count lesson submissions are waiting for your review.',
+                    $pendingLessons,
+                    ['count' => $pendingLessons]
+                ),
+                'url' => route('lesson-approvals.index'),
+                'label' => __('Review lessons'),
+            ];
+        }
+
+        $pendingCompletions = (int) $courses->sum('pending_completions');
+
+        if ($pendingCompletions > 0) {
+            $tips[] = [
+                'tone' => 'action',
+                'text' => trans_choice(
+                    ':count course completion request needs a decision.|:count course completion requests need a decision.',
+                    $pendingCompletions,
+                    ['count' => $pendingCompletions]
+                ),
+                'url' => route('module-approvals.index'),
+                'label' => __('Review completions'),
+            ];
+        }
+
+        // The two worst-performing courses, with the reason spelled out.
+        foreach ($courses->where('health', self::HEALTH_ATTENTION)->take(2) as $course) {
+            $tips[] = [
+                'tone' => 'warning',
+                'text' => __(':course needs attention: :reason.', [
+                    'course' => $course['module']->title,
+                    'reason' => strtolower((string) $course['reason']),
+                ]),
+                'url' => route('modules.show', $course['module']),
+                'label' => __('Open course'),
+            ];
+        }
+
+        // Courses nobody is taking yet.
+        foreach ($courses->where('learners', 0)->take(2) as $course) {
+            $tips[] = [
+                'tone' => 'tip',
+                'text' => __(':course has no learners yet — assign it so it appears on their dashboard.', [
+                    'course' => $course['module']->title,
+                ]),
+                'url' => route('modules.assign.index', $course['module']),
+                'label' => __('Assign learners'),
+            ];
+        }
+
+        // A course with no learner past the first quarter is usually a content
+        // or sequencing problem rather than a motivation problem.
+        $stalled = $courses->where('learners', '>', 0)
+            ->where('avg_progress', '<', 25)
+            ->where('pending_reviews', 0)
+            ->take(1);
+
+        foreach ($stalled as $course) {
+            $tips[] = [
+                'tone' => 'tip',
+                'text' => __('Learners in :course average :rate% progress — check whether the first lesson is clear enough.', [
+                    'course' => $course['module']->title,
+                    'rate' => round($course['avg_progress']),
+                ]),
+                'url' => route('modules.show', $course['module']),
+                'label' => __('Open course'),
+            ];
+        }
+
+        // Courses without an assessment cannot prove learning happened.
+        $noQuiz = $courses->where('learners', '>', 0)->filter(fn ($course) => $course['module']->quizzes_count === 0)->take(1);
+
+        foreach ($noQuiz as $course) {
+            $tips[] = [
+                'tone' => 'tip',
+                'text' => __(':course has no quiz yet — add a short one so completion means something.', [
+                    'course' => $course['module']->title,
+                ]),
+                'url' => route('quizzes.create'),
+                'label' => __('Add a quiz'),
+            ];
+        }
+
+        if ($tips === []) {
+            $tips[] = [
+                'tone' => 'good',
+                'text' => __('Everything is on track: no reviews are waiting and every course has learners.'),
+                'url' => route('modules.index'),
+                'label' => __('View courses'),
+            ];
+        }
+
+        return array_slice($tips, 0, 6);
+    }
+
+    /**
+     * Certificates this instructor signed off. Instructors never see the
+     * institute-wide certificate count — only the ones they issued.
+     */
+    public function certificatesIssued(User $instructor): int
+    {
+        return Certificate::where('issued_by', $instructor->id)->count();
+    }
+
+    public function recentCertificates(User $instructor, int $limit = 5): Collection
+    {
+        return Certificate::with(['user', 'module'])
+            ->where('issued_by', $instructor->id)
+            ->latest('issued_at')
+            ->take($limit)
+            ->get();
+    }
+
+    /**
+     * Everything the instructor dashboard renders, in one call.
+     *
+     * @return array<string, mixed>
+     */
+    public function overview(User $instructor): array
+    {
+        $modules = $this->managedModules($instructor);
+        $courses = $this->courseStats($modules);
+        $withLearners = $courses->where('learners', '>', 0);
+
+        return [
+            'courses' => $courses,
+            'attention' => $courses->where('health', self::HEALTH_ATTENTION)
+                ->sortByDesc('pending_reviews')
+                ->values(),
+            'top_performer' => $this->topPerformer($modules),
+            'best_course' => $withLearners->sortByDesc('completion_rate')->first(),
+            'recommendations' => $this->recommendations($courses),
+            'certificates_issued' => $this->certificatesIssued($instructor),
+            'recent_certificates' => $this->recentCertificates($instructor, 5),
+            'totals' => [
+                'courses' => $modules->count(),
+                'learners' => (int) $courses->sum('learners'),
+                'completed' => (int) $courses->sum('completed'),
+                'pending_reviews' => (int) $courses->sum('pending_reviews'),
+                'completion_rate' => round((float) ($withLearners->avg('completion_rate') ?? 0), 1),
+            ],
+        ];
+    }
+}
+
+
+
+
+===== \app\Services\LearningHistoryService.php =====
+<?php
+
+namespace App\Services;
+
+use App\Models\AssignedModule;
+use App\Models\Certificate;
+use App\Models\EnrollmentRequest;
+use App\Models\LearningTimeLog;
+use App\Models\ModuleCompletionApproval;
+use App\Models\ModuleProgress;
+use App\Models\TrainingModule;
+use App\Models\User;
+use Illuminate\Support\Collection;
+
+/**
+ * The learner's own record of what they have done.
+ *
+ * Completed courses are the same rows that satisfy prerequisites, so the
+ * history page and the enrolment gate can never disagree: an approved
+ * completion request (or an enrollment marked completed) is what counts.
+ */
+class LearningHistoryService
+{
+    /**
+     * @return array{
+     *     completed: Collection,
+     *     in_progress: Collection,
+     *     requested: Collection,
+     *     stats: array<string, int|float>
+     * }
+     */
+    public function summary(User $user, int $limit = 0): array
+    {
+        $completed = $this->completedCourses($user);
+
+        $inProgress = AssignedModule::with(['module.category', 'module.creator'])
+            ->where('user_id', $user->id)
+            ->where('status', '!=', 'completed')
+            ->whereHas('module')
+            ->latest()
+            ->get()
+            ->map(function (AssignedModule $assignment) use ($user) {
+                return [
+                    'assignment' => $assignment,
+                    'module' => $assignment->module,
+                    'progress' => $this->progressFor($user, $assignment->training_module_id),
+                ];
+            })
+            ->sortByDesc(fn (array $row) => $row['progress']['percentage'] ?? 0)
+            ->values();
+
+        $requested = EnrollmentRequest::with(['module.category'])
+            ->where('user_id', $user->id)
+            ->where('status', 'pending')
+            ->latest()
+            ->get()
+            ->filter(fn (EnrollmentRequest $request) => $request->module !== null)
+            ->values();
+
+        $stats = [
+            'completed' => $completed->count(),
+            'in_progress' => $inProgress->count(),
+            'certificates' => Certificate::where('user_id', $user->id)->count(),
+            'learning_minutes' => (int) round(
+                LearningTimeLog::where('user_id', $user->id)->sum('seconds') / 60
+            ),
+            'learning_hours' => round(
+                LearningTimeLog::where('user_id', $user->id)->sum('seconds') / 3600,
+                1
+            ),
+        ];
+
+        return [
+            'completed' => $limit > 0 ? $completed->take($limit)->values() : $completed,
+            'in_progress' => $limit > 0 ? $inProgress->take($limit)->values() : $inProgress,
+            'requested' => $requested,
+            'stats' => $stats,
+        ];
+    }
+
+    /**
+     * Minutes spent per course, biggest first. The learner's own question —
+     * "where did my time actually go?" — answered from the heartbeat log.
+     *
+     * @return Collection<int, array{module: TrainingModule, minutes: int, share: float, last_seen: ?\Illuminate\Support\Carbon}>
+     */
+    public function timePerCourse(User $user, int $limit = 6): Collection
+    {
+        $rows = LearningTimeLog::query()
+            ->where('user_id', $user->id)
+            ->select('training_module_id')
+            ->selectRaw('SUM(seconds) as total_seconds')
+            ->selectRaw('MAX(tracked_on) as last_seen')
+            ->groupBy('training_module_id')
+            ->orderByDesc('total_seconds')
+            ->take($limit)
+            ->get();
+
+        $modules = TrainingModule::whereIn('id', $rows->pluck('training_module_id'))
+            ->get()
+            ->keyBy('id');
+
+        $total = max((int) $rows->sum('total_seconds'), 1);
+
+        return $rows
+            ->map(function ($row) use ($modules, $total) {
+                $module = $modules->get($row->training_module_id);
+
+                if (! $module) {
+                    return null;
+                }
+
+                return [
+                    'module' => $module,
+                    'minutes' => (int) round($row->total_seconds / 60),
+                    'share' => round(((int) $row->total_seconds / $total) * 100, 1),
+                    'last_seen' => $row->last_seen,
+                ];
+            })
+            ->filter()
+            ->values();
+    }
+
+    /**
+     * Minutes per week for the last $weeks weeks, oldest first, for the
+     * activity strip on the profile.
+     *
+     * @return array<int, array{label: string, minutes: int}>
+     */
+    public function weeklyActivity(User $user, int $weeks = 8): array
+    {
+        $start = now()->startOfWeek()->subWeeks($weeks - 1);
+
+        $logs = LearningTimeLog::query()
+            ->where('user_id', $user->id)
+            ->where('tracked_on', '>=', $start->toDateString())
+            ->get(['tracked_on', 'seconds']);
+
+        $buckets = [];
+
+        for ($i = 0; $i < $weeks; $i++) {
+            $weekStart = $start->copy()->addWeeks($i);
+            $key = $weekStart->format('Y-m-d');
+            $buckets[$key] = [
+                'label' => $weekStart->format('j M'),
+                'minutes' => 0,
+            ];
+        }
+
+        foreach ($logs as $log) {
+            $weekStart = \Illuminate\Support\Carbon::parse($log->tracked_on)->startOfWeek()->format('Y-m-d');
+
+            if (isset($buckets[$weekStart])) {
+                $buckets[$weekStart]['minutes'] += (int) round($log->seconds / 60);
+            }
+        }
+
+        return array_values($buckets);
+    }
+
+    /**
+     * Certificates the learner holds, newest first.
+     */
+    public function certificates(User $user): Collection
+    {
+        return Certificate::with(['module.category'])
+            ->where('user_id', $user->id)
+            ->latest('issued_at')
+            ->get();
+    }
+
+    /**
+     * Completed courses, newest first, with the sign-off date and certificate.
+     */
+    public function completedCourses(User $user, int $limit = 0): Collection
+    {
+        $certificates = Certificate::where('user_id', $user->id)
+            ->get()
+            ->keyBy('training_module_id');
+
+        $approvals = ModuleCompletionApproval::with(['module.category', 'approver'])
+            ->where('user_id', $user->id)
+            ->where('status', 'approved')
+            ->get()
+            ->keyBy('training_module_id');
+
+        $rows = collect();
+
+        foreach ($approvals as $moduleId => $approval) {
+            if (! $approval->module) {
+                continue;
+            }
+
+            $rows->push($this->historyRow(
+                $user,
+                $approval->module,
+                $approval->approved_at ?? $approval->updated_at,
+                $approval->approver?->name,
+                $certificates->get($moduleId),
+            ));
+        }
+
+        // Legacy or manually completed enrollments that have no approval row.
+        $fallback = AssignedModule::with(['module.category'])
+            ->where('user_id', $user->id)
+            ->where('status', 'completed')
+            ->get();
+
+        foreach ($fallback as $assignment) {
+            if (! $assignment->module || $approvals->has($assignment->training_module_id)) {
+                continue;
+            }
+
+            $rows->push($this->historyRow(
+                $user,
+                $assignment->module,
+                $assignment->updated_at,
+                null,
+                $certificates->get($assignment->training_module_id),
+            ));
+        }
+
+        $rows = $rows->sortByDesc(fn (array $row) => $row['completed_at']?->timestamp ?? 0)->values();
+
+        return $limit > 0 ? $rows->take($limit)->values() : $rows;
+    }
+
+    protected function historyRow(
+        User $user,
+        TrainingModule $module,
+        $completedAt,
+        ?string $approvedBy,
+        ?Certificate $certificate
+    ): array {
+        return [
+            'module' => $module,
+            'completed_at' => $completedAt,
+            'approved_by' => $approvedBy,
+            'certificate' => $certificate,
+            'progress' => $this->progressFor($user, $module->id),
+            'prerequisites' => $module->prerequisites()->orderBy('title')->get(['training_modules.id', 'title']),
+        ];
+    }
+
+    protected function progressFor(User $user, int $moduleId): ?ModuleProgress
+    {
+        return ModuleProgress::where('user_id', $user->id)
+            ->where('training_module_id', $moduleId)
+            ->first();
+    }
+}
+
+
+===== \app\Services\MediaService.php =====
+<?php
+
+namespace App\Services;
+
+use App\Models\MediaItem;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
+
+/**
+ * Stores and removes the files attached to a module or a lesson.
+ *
+ * Uploads are appended, never replaced: an instructor can add a second PDF to
+ * an existing course without losing the first one.
+ */
+class MediaService
+{
+    /**
+     * @param  array<int, UploadedFile|null>  $files
+     * @return array<int, MediaItem>
+     */
+    public function storeFiles(Model $owner, array $files, string $kind, string $directory): array
+    {
+        $created = [];
+        $position = (int) $owner->media()->max('position');
+
+        foreach ($files as $file) {
+            if (! $file instanceof UploadedFile || ! $file->isValid()) {
+                continue;
+            }
+
+            $position += 10;
+            $originalName = $file->getClientOriginalName() ?: 'file.' . $file->getClientOriginalExtension();
+
+            $created[] = $owner->media()->create([
+                'kind' => $kind,
+                'title' => null,
+                'file_path' => $file->store($directory, 'public'),
+                'original_name' => $originalName,
+                'mime_type' => $file->getClientMimeType(),
+                'size_bytes' => $file->getSize(),
+                'position' => $position,
+            ]);
+        }
+
+        return $created;
+    }
+
+    /**
+     * Remove files selected in an edit form. Only items that really belong to
+     * the given owner are touched.
+     *
+     * @param  array<int, mixed>  $ids
+     */
+    public function removeByIds(Model $owner, array $ids): int
+    {
+        $ids = collect($ids)->filter(fn ($id) => is_numeric($id))->map(fn ($id) => (int) $id)->unique();
+
+        if ($ids->isEmpty()) {
+            return 0;
+        }
+
+        $items = $owner->media()->whereIn('id', $ids)->get();
+
+        foreach ($items as $item) {
+            $this->deleteItem($item);
+        }
+
+        return $items->count();
+    }
+
+    /**
+     * Rename stored files from the edit form (media_titles[<id>] => label).
+     *
+     * @param  array<int|string, mixed>  $titles
+     */
+    public function updateTitles(Model $owner, array $titles): void
+    {
+        $ids = collect($titles)->keys()->filter(fn ($id) => is_numeric($id))->map(fn ($id) => (int) $id);
+
+        if ($ids->isEmpty()) {
+            return;
+        }
+
+        $items = $owner->media()->whereIn('id', $ids)->get()->keyBy('id');
+
+        foreach ($items as $id => $item) {
+            $title = trim((string) ($titles[$id] ?? ''));
+            $item->title = $title === '' ? null : Str::limit($title, 255, '');
+            $item->save();
+        }
+    }
+
+    public function deleteItem(MediaItem $item): void
+    {
+        $this->deleteFile($item->file_path);
+        $item->delete();
+    }
+
+    /**
+     * Used when a module or lesson is deleted.
+     */
+    public function deleteAll(Model $owner): void
+    {
+        foreach ($owner->media()->get() as $item) {
+            $this->deleteItem($item);
+        }
+    }
+
+    public function deleteFile(?string $path): void
+    {
+        if ($path && ! Str::contains($path, '://') && Storage::disk('public')->exists($path)) {
+            Storage::disk('public')->delete($path);
+        }
+    }
+}
+
+
+===== \app\Services\NotificationService.php =====
+<?php
+
+namespace App\Services;
+
+use App\Models\AssignedModule;
+use App\Models\Certificate;
+use App\Models\AssignmentSubmission;
+use App\Models\CourseAssignment;
+use App\Models\LessonCompletion;
+use App\Models\PeerReview;
+use App\Models\ModuleCompletionApproval;
+use App\Models\QuizAttempt;
+use App\Models\RetakeRequest;
+use App\Models\TrainingModule;
+use App\Models\User;
+use App\Notifications\WorkflowNotification;
+use Illuminate\Database\QueryException;
+use Illuminate\Notifications\Notification;
+use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
+
+/**
+ * Canonical notification delivery and workflow fan-out service.
+ * Staff events resolve the assigning instructor, course creator, course
+ * advisors, and every account with the admin role in one place.
+ */
+class NotificationService
+{
+    public function send(User $recipient, Notification $notification, ?string $eventKey = null): bool
+    {
+        if ($eventKey === null) {
+            $recipient->notify($notification);
+
+            return true;
+        }
+
+        try {
+            return DB::transaction(function () use ($recipient, $notification, $eventKey) {
+                $inserted = DB::table('workflow_notification_deliveries')->insertOrIgnore([
+                    'user_id' => $recipient->id,
+                    'event_key' => $eventKey,
+                    'created_at' => now(),
+                    'updated_at' => now(),
+                ]);
+
+                if ($inserted === 0) {
+                    return false;
+                }
+
+                $recipient->notify($notification);
+
+                return true;
+            });
+        } catch (QueryException $exception) {
+            if (DB::table('workflow_notification_deliveries')
+                ->where('user_id', $recipient->id)
+                ->where('event_key', $eventKey)
+                ->exists()) {
+                return false;
+            }
+
+            throw $exception;
+        }
+    }
+
+    public function notify(
+        User $recipient,
+        string $type,
+        string $message,
+        ?string $url = null,
+        array $meta = [],
+        ?string $eventKey = null,
+    ): bool {
+        return $this->send($recipient, new WorkflowNotification($type, $message, $url, $meta), $eventKey);
+    }
+
+    public function enrollmentRequested(TrainingModule $module, User $learner): void
+    {
+        $this->sendWorkflow($learner, 'enrollment_request_received', "Your request to join '{$module->title}' was received.", route('modules.show', $module));
+        $this->notifyStaff($module, null, 'enrollment_requested', "{$learner->name} requested enrollment in '{$module->title}'.", route('enrollment-approvals.index'), [
+            'learner_id' => $learner->id, 'learner_name' => $learner->name,
+        ]);
+    }
+
+    public function enrollmentDecided(
+        TrainingModule $module,
+        User $learner,
+        bool $approved,
+        ?AssignedModule $assignment = null,
+        ?string $reason = null,
+    ): void {
+        $state = $approved ? 'approved' : 'rejected';
+        $message = $approved
+            ? "Your enrollment in '{$module->title}' was approved."
+            : "Your enrollment in '{$module->title}' was declined." . ($reason ? " {$reason}" : '');
+        $this->sendWorkflow($learner, 'enrollment_' . $state, $message, $approved ? route('modules.show', $module) : route('discover.index'));
+        $this->notifyStaff($module, $assignment, 'enrollment_' . $state, "{$learner->name}'s enrollment in '{$module->title}' was {$state}.", route('modules.assign.index', $module), [
+            'learner_id' => $learner->id, 'learner_name' => $learner->name,
+        ]);
+    }
+
+    public function lessonSubmitted(LessonCompletion $completion): void
+    {
+        $completion->loadMissing(['user', 'lesson', 'module']);
+        $module = $completion->module;
+        $assignment = $this->learnerAssignment($module, $completion->user);
+        $this->sendWorkflow($completion->user, 'lesson_submission_received', "Your lesson '{$completion->lesson->title}' was submitted for review.", route('modules.lessons.show', [$module, $completion->lesson]));
+        $this->notifyStaff($module, $assignment, 'lesson_submitted', "{$completion->user->name} submitted '{$completion->lesson->title}' for review.", route('lesson-approvals.index'), [
+            'lesson_completion_id' => $completion->id, 'learner_id' => $completion->user_id,
+        ]);
+    }
+
+    public function lessonDecided(LessonCompletion $completion): void
+    {
+        $completion->loadMissing(['user', 'lesson', 'module']);
+        $approved = $completion->status === 'approved';
+        $message = $approved
+            ? "Your completion of '{$completion->lesson->title}' was approved."
+            : "Your completion of '{$completion->lesson->title}' was sent back: " . ($completion->rejection_reason ?: 'Please review the instructor feedback.');
+        $this->sendWorkflow($completion->user, $approved ? 'lesson_approved' : 'lesson_rejected', $message, route('modules.lessons.show', [$completion->module, $completion->lesson]));
+        $this->notifyStaff($completion->module, $this->learnerAssignment($completion->module, $completion->user), $approved ? 'lesson_approved' : 'lesson_rejected', "{$completion->user->name}'s submission for '{$completion->lesson->title}' was {$completion->status}.", route('lesson-approvals.index'), [
+            'lesson_completion_id' => $completion->id, 'learner_id' => $completion->user_id,
+        ]);
+    }
+
+    public function moduleSubmitted(ModuleCompletionApproval $approval): void
+    {
+        $approval->loadMissing(['learner', 'module']);
+        $this->sendWorkflow($approval->learner, 'module_submission_received', "Your completion request for '{$approval->module->title}' was sent for review.", route('modules.show', $approval->module));
+        $this->notifyStaff($approval->module, $this->learnerAssignment($approval->module, $approval->learner), 'module_submitted', "{$approval->learner->name} submitted '{$approval->module->title}' for completion review.", route('module-approvals.index'), [
+            'module_completion_approval_id' => $approval->id, 'learner_id' => $approval->user_id,
+        ]);
+    }
+
+    public function moduleDecided(ModuleCompletionApproval $approval): void
+    {
+        $approval->loadMissing(['learner', 'module']);
+        $approved = $approval->status === 'approved';
+        $message = $approved
+            ? "Your completion of '{$approval->module->title}' was approved."
+            : "Your completion of '{$approval->module->title}' was not approved: " . ($approval->notes ?: 'Please review the instructor feedback.');
+        $this->sendWorkflow($approval->learner, $approved ? 'module_approved' : 'module_rejected', $message, $approved ? route('certificates.index') : route('modules.show', $approval->module));
+        $this->notifyStaff($approval->module, $this->learnerAssignment($approval->module, $approval->learner), $approved ? 'module_approved' : 'module_rejected', "{$approval->learner->name}'s completion of '{$approval->module->title}' was {$approval->status}.", route('module-approvals.index'), [
+            'module_completion_approval_id' => $approval->id, 'learner_id' => $approval->user_id,
+        ]);
+    }
+
+    public function certificateIssued(Certificate $certificate): void
+    {
+        $certificate->loadMissing(['user', 'module']);
+        $this->sendWorkflow($certificate->user, 'certificate_issued', "You have been issued a certificate for '{$certificate->module->title}'.", route('certificates.index'), [
+            'certificate_id' => $certificate->id, 'module_id' => $certificate->training_module_id,
+        ]);
+        $this->notifyStaff($certificate->module, $this->learnerAssignment($certificate->module, $certificate->user), 'certificate_issued', "{$certificate->user->name} was issued a certificate for '{$certificate->module->title}'.", route('admin.certificates.index'), [
+            'certificate_id' => $certificate->id, 'learner_id' => $certificate->user_id,
+        ]);
+    }
+
+    public function certificateRevoked(Certificate $certificate): void
+    {
+        $certificate->loadMissing(['user', 'module']);
+        $this->sendWorkflow($certificate->user, 'certificate_revoked', "Your certificate for '{$certificate->module->title}' has been revoked.", route('certificates.index'), [
+            'certificate_id' => $certificate->id, 'module_id' => $certificate->training_module_id,
+        ]);
+        $this->notifyStaff($certificate->module, $this->learnerAssignment($certificate->module, $certificate->user), 'certificate_revoked', "{$certificate->user->name}'s certificate for '{$certificate->module->title}' was revoked.", route('admin.certificates.index'), [
+            'certificate_id' => $certificate->id, 'learner_id' => $certificate->user_id,
+        ]);
+    }
+
+    public function quizAttempted(QuizAttempt $attempt): void
+    {
+        $attempt->loadMissing(['user', 'quiz.module']);
+        $module = $attempt->quiz->module;
+        $assignment = $this->learnerAssignment($module, $attempt->user);
+        $message = "{$attempt->user->name} {$attempt->status} quiz '{$attempt->quiz->title}' with {$attempt->score}%.";
+        $this->sendWorkflow($attempt->user, 'quiz_attempt', "You {$attempt->status} '{$attempt->quiz->title}' with {$attempt->score}%.", route('quizzes.results', $attempt->quiz_id), [
+            'quiz_id' => $attempt->quiz_id, 'score' => $attempt->score, 'status' => $attempt->status,
+        ]);
+        $this->notifyStaff($module, $assignment, 'quiz_attempt', $message, route('quizzes.results', $attempt->quiz_id), [
+            'quiz_id' => $attempt->quiz_id, 'learner_id' => $attempt->user_id, 'score' => $attempt->score, 'status' => $attempt->status,
+        ]);
+    }
+
+    public function retakeRequested(RetakeRequest $retakeRequest): void
+    {
+        $retakeRequest->loadMissing(['user', 'requestable']);
+        $module = $this->moduleForRetake($retakeRequest);
+        if (! $module) return;
+
+        $item = $retakeRequest->requestable;
+        $itemTitle = $item->title ?? 'learning activity';
+        $this->sendWorkflow($retakeRequest->user, 'retake_request_received', "Your request to retake '{$itemTitle}' was sent for review.", route('my.progress'));
+        $this->notifyStaff($module, $this->learnerAssignment($module, $retakeRequest->user), 'retake_request', "{$retakeRequest->user->name} requested a retake for '{$itemTitle}'.", route('retake-requests.index'), [
+            'request_id' => $retakeRequest->id, 'learner_id' => $retakeRequest->user_id,
+        ]);
+    }
+
+    public function retakeDecided(RetakeRequest $retakeRequest): void
+    {
+        $retakeRequest->loadMissing(['user', 'requestable']);
+        $module = $this->moduleForRetake($retakeRequest);
+        if (! $module) return;
+
+        $item = $retakeRequest->requestable;
+        $itemTitle = $item->title ?? 'learning activity';
+        $this->sendWorkflow($retakeRequest->user, 'retake_response', "Your retake request for '{$itemTitle}' was {$retakeRequest->status}.", route('my.progress'), [
+            'request_id' => $retakeRequest->id, 'status' => $retakeRequest->status,
+        ]);
+        $this->notifyStaff($module, $this->learnerAssignment($module, $retakeRequest->user), 'retake_response', "{$retakeRequest->user->name}'s retake request for '{$itemTitle}' was {$retakeRequest->status}.", route('retake-requests.index'), [
+            'request_id' => $retakeRequest->id, 'learner_id' => $retakeRequest->user_id,
+        ]);
+    }
+
+    public function assignmentPublished(CourseAssignment $assignment): void
+    {
+        $assignment->loadMissing('module');
+        foreach ($assignment->module->assignments()->with('user')->get()->pluck('user')->filter() as $learner) {
+            $this->sendWorkflow($learner, 'assignment_published', "A new assignment, '{$assignment->title}', is available in '{$assignment->module->title}'.", route('coursework.show', $assignment), [
+                'assignment_id' => $assignment->id, 'module_id' => $assignment->training_module_id,
+            ]);
+        }
+        $this->notifyStaff($assignment->module, null, 'assignment_published', "Assignment '{$assignment->title}' was published for '{$assignment->module->title}'.", route('coursework.review', $assignment), [
+            'assignment_id' => $assignment->id,
+        ]);
+    }
+
+    public function assignmentSubmissionReceived(AssignmentSubmission $submission, bool $awaitingPeerFeedback = false): void
+    {
+        $submission->loadMissing(['learner', 'assignment.module']);
+        $assignment = $submission->assignment;
+        $this->sendWorkflow($submission->learner, 'assignment_submission_received', "Your submission for '{$assignment->title}' was received.", route('coursework.show', $assignment), [
+            'assignment_id' => $assignment->id, 'submission_id' => $submission->id,
+        ]);
+        if (! $awaitingPeerFeedback) {
+            $this->notifyStaff($assignment->module, $this->learnerAssignment($assignment->module, $submission->learner), 'assignment_submitted', "{$submission->learner->name} submitted work for '{$assignment->title}'.", route('coursework.review', $assignment), [
+                'assignment_id' => $assignment->id, 'submission_id' => $submission->id,
+            ]);
+        }
+    }
+
+    public function peerReviewRequested(PeerReview $peerReview): void
+    {
+        $peerReview->loadMissing(['reviewer', 'submission.assignment']);
+        $assignment = $peerReview->submission->assignment;
+        $this->sendWorkflow($peerReview->reviewer, 'peer_review_requested', "You have been asked to review a peer's submission for '{$assignment->title}'.", route('coursework.show', $assignment), [
+            'assignment_id' => $assignment->id, 'submission_id' => $peerReview->assignment_submission_id,
+        ]);
+    }
+
+    public function peerFeedbackSubmitted(PeerReview $peerReview): void
+    {
+        $peerReview->loadMissing(['submission.learner', 'submission.assignment.module']);
+        $submission = $peerReview->submission;
+        $assignment = $submission->assignment;
+        $this->sendWorkflow($submission->learner, 'peer_feedback_received', "A peer submitted feedback on your '{$assignment->title}' assignment.", route('coursework.show', $assignment), [
+            'assignment_id' => $assignment->id, 'submission_id' => $submission->id,
+        ]);
+        if ($submission->peerReviews()->where('status', '!=', 'submitted')->doesntExist()) {
+            $submission->update(['status' => 'instructor_review']);
+            $this->notifyStaff($assignment->module, $this->learnerAssignment($assignment->module, $submission->learner), 'peer_reviews_completed', "Peer feedback is complete for '{$assignment->title}'; the submission is ready for your review.", route('coursework.review', $assignment), [
+                'assignment_id' => $assignment->id, 'submission_id' => $submission->id,
+            ]);
+        }
+    }
+
+    public function peerFeedbackModerated(PeerReview $peerReview): void
+    {
+        $peerReview->loadMissing(['submission.learner', 'submission.assignment']);
+        $submission = $peerReview->submission;
+        $this->sendWorkflow($submission->learner, 'peer_feedback_moderated', "Instructor review of peer feedback on '{$submission->assignment->title}' is complete.", route('coursework.show', $submission->assignment), [
+            'assignment_id' => $submission->course_assignment_id, 'submission_id' => $submission->id,
+        ]);
+    }
+
+    public function assignmentGraded(AssignmentSubmission $submission): void
+    {
+        $submission->loadMissing(['learner', 'assignment']);
+        $this->sendWorkflow($submission->learner, 'assignment_result', "Your '{$submission->assignment->title}' assignment was marked " . strtoupper($submission->result) . '.', route('coursework.show', $submission->assignment), [
+            'assignment_id' => $submission->course_assignment_id, 'submission_id' => $submission->id, 'result' => $submission->result,
+        ]);
+    }
+
+    /** @return Collection<int, User> */
+    public function staffRecipients(TrainingModule $module, ?AssignedModule $assignment = null): Collection
+    {
+        $module->loadMissing(['creator', 'advisors']);
+        $assignment?->loadMissing('assigner');
+
+        return collect([$assignment?->assigner, $module->creator])
+            ->merge($module->advisors)
+            ->merge(User::role('admin')->get())
+            ->filter(fn ($user) => $user instanceof User)
+            ->unique('id')
+            ->values();
+    }
+
+    /** @return Collection<int, User> */
+    public function courseInstructors(AssignedModule $assignment): Collection
+    {
+        $assignment->loadMissing(['assigner', 'module.creator', 'module.advisors']);
+
+        return collect([$assignment->assigner])
+            ->merge($assignment->module ? $this->moduleInstructors($assignment->module) : collect())
+            ->filter(fn ($user) => $user instanceof User && $user->hasAnyRole(['instructor', 'instructor_manager']))
+            ->unique('id')
+            ->values();
+    }
+
+    /** @return Collection<int, User> */
+    public function moduleInstructors(TrainingModule $module): Collection
+    {
+        $module->loadMissing(['creator', 'advisors']);
+
+        return collect([$module->creator, ...$module->advisors->all()])
+            ->filter(fn ($user) => $user instanceof User && $user->hasAnyRole(['instructor', 'instructor_manager']))
+            ->unique('id')
+            ->values();
+    }
+
+    public function primaryModuleReviewer(TrainingModule $module): ?User
+    {
+        $module->loadMissing(['creator', 'advisors']);
+        $candidates = collect([$module->creator, ...$module->advisors->all()])->filter(fn ($user) => $user instanceof User)->unique('id');
+
+        return $candidates->first(fn (User $user) => $user->hasAnyRole(['instructor', 'instructor_manager']))
+            ?? $candidates->first(fn (User $user) => $user->hasRole('admin'));
+    }
+
+    public function primaryCourseReviewer(AssignedModule $assignment): ?User
+    {
+        $assignment->loadMissing(['assigner', 'module.creator', 'module.advisors']);
+        $candidates = collect([$assignment->assigner])
+            ->merge($assignment->module ? collect([$this->primaryModuleReviewer($assignment->module)]) : collect())
+            ->filter(fn ($user) => $user instanceof User)
+            ->unique('id');
+
+        return $candidates->first(fn (User $user) => $user->hasAnyRole(['instructor', 'instructor_manager']))
+            ?? $candidates->first(fn (User $user) => $user->hasRole('admin'));
+    }
+
+    public function learnerManagers(User $learner, ?AssignedModule $assignment = null): Collection
+    {
+        $learner->loadMissing('manager', 'department.head');
+
+        return collect([$learner->manager, $learner->department?->head, $assignment?->module?->department?->head])
+            ->filter(fn ($user) => $user instanceof User && $user->id !== $learner->id)
+            ->unique('id')
+            ->values();
+    }
+
+    public function admins(): Collection
+    {
+        return User::role('admin')->get()->unique('id')->values();
+    }
+
+    private function notifyStaff(TrainingModule $module, ?AssignedModule $assignment, string $type, string $message, ?string $url, array $meta = []): void
+    {
+        foreach ($this->staffRecipients($module, $assignment) as $recipient) {
+            $this->sendWorkflow($recipient, $type, $message, $url, $meta);
+        }
+    }
+
+    private function sendWorkflow(User $recipient, string $type, string $message, ?string $url, array $meta = []): void
+    {
+        $this->send($recipient, new WorkflowNotification($type, $message, $url, $meta, true));
+    }
+
+    private function learnerAssignment(TrainingModule $module, User $learner): ?AssignedModule
+    {
+        return AssignedModule::with('assigner')
+            ->where('training_module_id', $module->id)
+            ->where('user_id', $learner->id)
+            ->first();
+    }
+
+    private function moduleForRetake(RetakeRequest $retakeRequest): ?TrainingModule
+    {
+        $item = $retakeRequest->requestable;
+
+        return match (true) {
+            $item instanceof TrainingModule => $item,
+            $item instanceof \App\Models\Lesson, $item instanceof \App\Models\Quiz => $item->module,
+            default => null,
+        };
+    }
+}
+
+
+
+===== \app\Services\PrerequisiteService.php =====
+<?php
+
+namespace App\Services;
+
+use App\Models\AssignedModule;
+use App\Models\ModuleCompletionApproval;
+use App\Models\TrainingModule;
+use App\Models\User;
+use Illuminate\Support\Collection;
+
+/**
+ * Course prerequisites — one place that answers "has this learner finished
+ * what comes first?".
+ *
+ * Completion is read from the learner's own history, never from a flag on the
+ * course: a course counts as completed when the instructor approved the
+ * completion request (module_completion_approvals) or the enrollment is marked
+ * completed (assigned_modules). Both are written together by the approval
+ * workflow, so either row is a valid signal.
+ *
+ * Every gate — self enrollment, instructor approval, instructor assignment and
+ * the catalogue UI — must call this service, so the rule cannot drift between
+ * screens.
+ */
+class PrerequisiteService
+{
+    /** Cache of completed module ids per user for the current request. */
+    protected array $completedCache = [];
+
+    /**
+     * Modules this learner has completed, across both history tables.
+     *
+     * @return array<int, int>
+     */
+    public function completedModuleIds(int $userId): array
+    {
+        if (array_key_exists($userId, $this->completedCache)) {
+            return $this->completedCache[$userId];
+        }
+
+        $approved = ModuleCompletionApproval::where('user_id', $userId)
+            ->where('status', 'approved')
+            ->pluck('training_module_id');
+
+        $assigned = AssignedModule::where('user_id', $userId)
+            ->where('status', 'completed')
+            ->pluck('training_module_id');
+
+        return $this->completedCache[$userId] = $approved
+            ->merge($assigned)
+            ->map(fn ($id) => (int) $id)
+            ->unique()
+            ->values()
+            ->all();
+    }
+
+    public function hasCompleted(int $userId, int $moduleId): bool
+    {
+        return in_array((int) $moduleId, $this->completedModuleIds($userId), true);
+    }
+
+    /**
+     * When each completed module was finished: module id => Carbon.
+     *
+     * @return array<int, \Illuminate\Support\Carbon>
+     */
+    public function completionDates(int $userId): array
+    {
+        $dates = [];
+
+        // Assignment rows are the fallback signal and also the older history.
+        foreach (AssignedModule::where('user_id', $userId)->where('status', 'completed')->get() as $assignment) {
+            $dates[(int) $assignment->training_module_id] = $assignment->updated_at;
+        }
+
+        // An approved request carries the real sign-off date, so it wins.
+        foreach (ModuleCompletionApproval::where('user_id', $userId)->where('status', 'approved')->get() as $approval) {
+            $dates[(int) $approval->training_module_id] = $approval->approved_at ?? $approval->updated_at;
+        }
+
+        return $dates;
+    }
+
+    /**
+     * Prerequisites of the module this learner has not completed yet.
+     *
+     * @param  array<int, int>|null  $completedIds  Pre-loaded history for list screens.
+     * @return Collection<int, TrainingModule>
+     */
+    public function missingFor(User $user, TrainingModule $module, ?array $completedIds = null): Collection
+    {
+        $completed = $completedIds ?? $this->completedModuleIds($user->id);
+
+        $prerequisites = $module->relationLoaded('prerequisites')
+            ? $module->prerequisites
+            : $module->prerequisites()->orderBy('title')->get();
+
+        return $prerequisites
+            ->reject(fn (TrainingModule $prerequisite) => in_array((int) $prerequisite->id, $completed, true))
+            ->values();
+    }
+
+    public function isEligible(User $user, TrainingModule $module): bool
+    {
+        return $this->missingFor($user, $module)->isEmpty();
+    }
+
+    /**
+     * Annotate a list of modules with their prerequisite state in one pass, so
+     * catalogue screens stay at two queries instead of two per card.
+     *
+     * @param  iterable<TrainingModule>  $modules
+     * @return array<int, array{prerequisites: Collection, missing: Collection, locked: bool}>
+     */
+    public function stateFor(User $user, iterable $modules): array
+    {
+        $completed = $this->completedModuleIds($user->id);
+        $state = [];
+
+        foreach ($modules as $module) {
+            $prerequisites = $module->relationLoaded('prerequisites')
+                ? $module->prerequisites
+                : $module->prerequisites()->orderBy('title')->get();
+
+            $missing = $prerequisites
+                ->reject(fn (TrainingModule $prerequisite) => in_array((int) $prerequisite->id, $completed, true))
+                ->values();
+
+            $state[(int) $module->id] = [
+                'prerequisites' => $prerequisites,
+                'missing' => $missing,
+                'locked' => $missing->isNotEmpty(),
+                'completed_ids' => $completed,
+            ];
+        }
+
+        return $state;
+    }
+
+    /**
+     * A readable reason to show the learner when a gate blocks them.
+     */
+    public function blockMessage(Collection $missing): string
+    {
+        $titles = $missing->pluck('title')->implode(', ');
+
+        return $missing->count() === 1
+            ? "Complete the prerequisite course first: {$titles}."
+            : "Complete these prerequisite courses first: {$titles}.";
+    }
+
+    /**
+     * Modules that (transitively) depend on the given module. Making any of
+     * them a prerequisite of $module would close a loop, so they are excluded
+     * from the prerequisite picker.
+     *
+     * @return array<int, int>
+     */
+    public function cycleRiskIds(TrainingModule $module): array
+    {
+        $risk = [];
+        $queue = [$module->id];
+        $seen = [(int) $module->id => true];
+
+        while ($queue !== []) {
+            $current = array_shift($queue);
+
+            $dependencies = \Illuminate\Support\Facades\DB::table('module_prerequisites')
+                ->where('prerequisite_module_id', $current)
+                ->pluck('training_module_id');
+
+            foreach ($dependencies as $dependencyId) {
+                $dependencyId = (int) $dependencyId;
+
+                if (isset($seen[$dependencyId])) {
+                    continue;
+                }
+
+                $seen[$dependencyId] = true;
+                $risk[] = $dependencyId;
+                $queue[] = $dependencyId;
+            }
+        }
+
+        return $risk;
+    }
+
+    /**
+     * Courses valid as a prerequisite of $module: everything except itself and
+     * anything that already depends on it.
+     *
+     * @return Collection<int, TrainingModule>
+     */
+    public function selectableModules(TrainingModule $module): Collection
+    {
+        $excluded = array_merge([$module->id], $this->cycleRiskIds($module));
+
+        return TrainingModule::whereNotIn('id', $excluded)
+            ->orderBy('title')
+            ->get(['id', 'title', 'status']);
+    }
+
+    /**
+     * Guard used on save: reject a prerequisite set that would create a loop
+     * or point the course at itself.
+     *
+     * @param  array<int, int|string>  $prerequisiteIds
+     * @return array<int, int> The offending ids (empty when the set is safe).
+     */
+    public function invalidPrerequisiteIds(TrainingModule $module, array $prerequisiteIds): array
+    {
+        $blocked = array_merge([(int) $module->id], $this->cycleRiskIds($module));
+
+        return collect($prerequisiteIds)
+            ->map(fn ($id) => (int) $id)
+            ->filter(fn (int $id) => in_array($id, $blocked, true))
+            ->unique()
+            ->values()
+            ->all();
+    }
+
+    public function forgetCachedHistory(): void
+    {
+        $this->completedCache = [];
+    }
+}
+
+
+===== \app\Services\ProgressService.php =====
+<?php
+
+namespace App\Services;
+
+use App\Models\AssignedModule;
+use App\Models\LessonCompletion;
+use App\Models\ModuleProgress;
+use App\Models\QuizAttempt;
+use App\Models\TrainingModule;
+
+/**
+ * Single source of truth for module progress.
+ *
+ * A module is measured in *tasks*: every lesson and every quiz is one task.
+ *
+ *   - a lesson task is done when the learner's completion row is approved
+ *   - a quiz task   is done when the learner has at least one passed attempt
+ *
+ *   percentage = completed tasks / total tasks * 100
+ *
+ * Every write path (lesson submit, lesson review, quiz submit, module approval,
+ * retake reset, enrollment) delegates here. No controller may compute progress
+ * on its own — that is what caused the previous 50/50 split, which capped any
+ * quiz-less module at 50% and credited learners who had done nothing.
+ */
+class ProgressService
+{
+    public function summary(int $userId, int $moduleId): array
+    {
+        $module = TrainingModule::find($moduleId);
+
+        if (! $module) {
+            return $this->emptySummary();
+        }
+
+        $lessonIds = $module->lessons()->pluck('id');
+        $quizIds = $module->quizzes()->pluck('id');
+
+        $totalLessons = $lessonIds->count();
+        $totalQuizzes = $quizIds->count();
+
+        $completedLessons = $lessonIds->isEmpty()
+            ? 0
+            : LessonCompletion::where('user_id', $userId)
+                ->whereIn('lesson_id', $lessonIds)
+                ->where('status', 'approved')
+                ->count();
+
+        $completedQuizzes = $quizIds->isEmpty()
+            ? 0
+            : QuizAttempt::where('user_id', $userId)
+                ->whereIn('quiz_id', $quizIds)
+                ->where('status', 'passed')
+                ->distinct()
+                ->count('quiz_id');
+
+        // Defensive: a duplicated completion row must never push a learner
+        // past the number of tasks that actually exist.
+        $completedLessons = min($completedLessons, $totalLessons);
+        $completedQuizzes = min($completedQuizzes, $totalQuizzes);
+
+        $totalTasks = $totalLessons + $totalQuizzes;
+        $completedTasks = $completedLessons + $completedQuizzes;
+
+        return [
+            'total_lessons' => $totalLessons,
+            'completed_lessons' => $completedLessons,
+            'total_quizzes' => $totalQuizzes,
+            'completed_quizzes' => $completedQuizzes,
+            'total_tasks' => $totalTasks,
+            'completed_tasks' => $completedTasks,
+            'remaining_tasks' => max($totalTasks - $completedTasks, 0),
+            'lesson_percentage' => $totalLessons > 0
+                ? min(100.0, round($completedLessons / $totalLessons * 100, 2))
+                : 0.0,
+            'quiz_percentage' => $totalQuizzes > 0
+                ? min(100.0, round($completedQuizzes / $totalQuizzes * 100, 2))
+                : 0.0,
+            'percentage' => $totalTasks > 0
+                ? min(100.0, round($completedTasks / $totalTasks * 100, 2))
+                : 0.0,
+            'is_complete' => $totalTasks > 0 && $completedTasks >= $totalTasks,
+        ];
+    }
+
+    /**
+     * Recompute and persist progress for one learner on one module.
+     */
+    public function recalculate(int $userId, int $moduleId): ModuleProgress
+    {
+        $summary = $this->summary($userId, $moduleId);
+
+        $enrolled = AssignedModule::where('user_id', $userId)
+            ->where('training_module_id', $moduleId)
+            ->exists();
+
+        $progress = ModuleProgress::firstOrNew([
+            'training_module_id' => $moduleId,
+            'user_id' => $userId,
+        ]);
+
+        $progress->completed_lessons = $summary['completed_lessons'];
+        $progress->total_lessons = $summary['total_lessons'];
+        $progress->completed_quizzes = $summary['completed_quizzes'];
+        $progress->total_quizzes = $summary['total_quizzes'];
+        $progress->lesson_percentage = $summary['lesson_percentage'];
+        $progress->quiz_percentage = $summary['quiz_percentage'];
+        $progress->percentage = $summary['percentage'];
+        $progress->computed_at = now();
+        $progress->last_accessed_at = $progress->last_accessed_at ?? now();
+
+        // Staff previewing a module are not learners: return the computed
+        // numbers without writing a row, so reports and rates stay honest.
+        if (! $enrolled) {
+            return $progress;
+        }
+
+        $progress->save();
+
+        return $progress;
+    }
+
+    /**
+     * Recompute every learner that is attached to a module (enrolled or with a
+     * progress row). Used when content is added/removed or a module is backfilled.
+     */
+    public function recalculateForModule(int $moduleId): int
+    {
+        $userIds = AssignedModule::where('training_module_id', $moduleId)->pluck('user_id')
+            ->merge(
+                ModuleProgress::where('training_module_id', $moduleId)->pluck('user_id')
+            )
+            ->unique()
+            ->values();
+
+        foreach ($userIds as $userId) {
+            $this->recalculate($userId, $moduleId);
+        }
+
+        return $userIds->count();
+    }
+
+    /**
+     * Recompute every progress row in the system (one-off repair / backfill).
+     */
+    public function recalculateAll(): int
+    {
+        // Query builder (not Eloquent) so merge() appends instead of collapsing
+        // models that share a null primary key.
+        $pairs = \Illuminate\Support\Facades\DB::table('module_progress')
+            ->select('user_id', 'training_module_id')
+            ->get()
+            ->merge(
+                \Illuminate\Support\Facades\DB::table('assigned_modules')
+                    ->select('user_id', 'training_module_id')
+                    ->get()
+            )
+            ->unique(fn ($row) => $row->user_id . ':' . $row->training_module_id);
+
+        foreach ($pairs as $pair) {
+            $this->recalculate((int) $pair->user_id, (int) $pair->training_module_id);
+        }
+
+        return $pairs->count();
+    }
+
+    protected function emptySummary(): array
+    {
+        return [
+            'total_lessons' => 0,
+            'completed_lessons' => 0,
+            'total_quizzes' => 0,
+            'completed_quizzes' => 0,
+            'total_tasks' => 0,
+            'completed_tasks' => 0,
+            'remaining_tasks' => 0,
+            'lesson_percentage' => 0.0,
+            'quiz_percentage' => 0.0,
+            'percentage' => 0.0,
+            'is_complete' => false,
+        ];
+    }
+}
+
+
+===== \app\Services\QuizAttemptService.php =====
+<?php
+
+namespace App\Services;
+
+use App\Models\Quiz;
+use App\Models\QuizAttempt;
+use App\Models\User;
+use Carbon\Carbon;
+use Illuminate\Support\Facades\DB;
+
+/**
+ * Owns the lifecycle of one sitting of a quiz (R8).
+ *
+ * Rules enforced here, all server-side:
+ *   - attempts_allowed (0 = unlimited) is a hard cap on *submitted* attempts
+ *   - cooldown_minutes blocks a retake for a cooling-off window after a failure
+ *   - time_limit_minutes sets a deadline when the sitting starts; the page
+ *     counts down and submits automatically, and submit() still re-checks it
+ *
+ * An "open" attempt is one that has started but not been submitted. Reloading
+ * the page resumes it and keeps the original deadline, so a refresh can never
+ * hand out extra time.
+ */
+class QuizAttemptService
+{
+    /**
+     * Returns a human-readable reason the learner may not sit the quiz, or
+     * null when they are allowed to start / resume.
+     */
+    public function blockReason(Quiz $quiz, User $user): ?string
+    {
+        // An in-progress sitting always resumes, even if the cap is now reached.
+        if ($this->openAttempt($quiz, $user)) {
+            return null;
+        }
+
+        $submitted = $this->submittedAttempts($quiz, $user);
+
+        if ($quiz->attempts_allowed > 0 && $submitted->count() >= $quiz->attempts_allowed) {
+            return "You have used all {$quiz->attempts_allowed} attempt(s) for this quiz.";
+        }
+
+        if ($quiz->cooldown_minutes > 0 && $submitted->isNotEmpty()) {
+            $last = $submitted->sortByDesc('submitted_at')->first();
+            $endedAt = $last->submitted_at ?? $last->updated_at;
+
+            if ($endedAt && $last->status === 'failed') {
+                $availableAt = Carbon::parse($endedAt)->addMinutes($quiz->cooldown_minutes);
+
+                if ($availableAt->isFuture()) {
+                    return 'You can retake this quiz from '
+                        . $availableAt->format('d M Y, H:i')
+                        . ' (' . $availableAt->diffForHumans() . ').';
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Resume the open sitting, or start a new one.
+     */
+    public function start(Quiz $quiz, User $user): QuizAttempt
+    {
+        if ($existing = $this->openAttempt($quiz, $user)) {
+            return $existing;
+        }
+
+        $lastNumber = (int) QuizAttempt::where('user_id', $user->id)
+            ->where('quiz_id', $quiz->id)
+            ->max('attempt_number');
+
+        $startedAt = now();
+
+        return QuizAttempt::create([
+            'user_id' => $user->id,
+            'quiz_id' => $quiz->id,
+            'score' => 0,
+            'status' => 'failed',
+            'attempt_number' => $lastNumber + 1,
+            'started_at' => $startedAt,
+            'expires_at' => $quiz->time_limit_minutes
+                ? $startedAt->copy()->addMinutes($quiz->time_limit_minutes)
+                : null,
+        ]);
+    }
+
+    public function openAttempt(Quiz $quiz, User $user): ?QuizAttempt
+    {
+        return QuizAttempt::where('user_id', $user->id)
+            ->where('quiz_id', $quiz->id)
+            ->whereNull('submitted_at')
+            ->latest('id')
+            ->first();
+    }
+
+    public function submittedAttempts(Quiz $quiz, User $user)
+    {
+        return QuizAttempt::where('user_id', $user->id)
+            ->where('quiz_id', $quiz->id)
+            ->whereNotNull('submitted_at')
+            ->get();
+    }
+
+    /**
+     * Seconds left on a sitting, or null when there is no time limit.
+     */
+    public function secondsRemaining(?QuizAttempt $attempt): ?int
+    {
+        if (! $attempt || ! $attempt->expires_at) {
+            return null;
+        }
+
+        return max(0, now()->diffInSeconds($attempt->expires_at, false));
+    }
+
+    /**
+     * Close a sitting and store its result.
+     */
+    public function finish(QuizAttempt $attempt, float $score, bool $passed): QuizAttempt
+    {
+        $attempt->update([
+            'score' => $score,
+            'status' => $passed ? 'passed' : 'failed',
+            'submitted_at' => now(),
+        ]);
+
+        return $attempt->refresh();
+    }
+
+    /**
+     * Shuffle questions and/or options for display, per the quiz settings.
+     * Order only affects presentation — grading is by question and option id.
+     */
+    public function applyShuffle(Quiz $quiz): Quiz
+    {
+        if ($quiz->shuffle_questions) {
+            $quiz->setRelation('questions', $quiz->questions->shuffle()->values());
+        }
+
+        if ($quiz->shuffle_options) {
+            $quiz->questions->each(function ($question) {
+                $question->setRelation('options', $question->options->shuffle()->values());
+            });
+        }
+
+        return $quiz;
+    }
+}
+
+
+===== \app\Services\WorkflowReminderService.php =====
+<?php
+
+namespace App\Services;
+
+use App\Models\AssignedModule;
+use App\Models\Certificate;
+use App\Models\CertificateRenewal;
+use App\Models\LessonCompletion;
+use App\Models\ModuleCompletionApproval;
+use App\Models\ModuleProgress;
+use App\Models\QuizAttempt;
+use App\Models\RetakeRequest;
+use App\Models\User;
+use App\Models\UserAnswer;
+use Carbon\CarbonImmutable;
+use Illuminate\Support\Facades\DB;
+
+class WorkflowReminderService
+{
+    public function __construct(private NotificationService $notifications)
+    {
+    }
+
+    public function sendTrainingReminders(): int
+    {
+        $sent = 0;
+        $today = CarbonImmutable::today();
+
+        AssignedModule::with(['user.manager', 'user.department.head', 'module.creator', 'module.advisors', 'module.department.head', 'assigner'])
+            ->whereNotNull('due_date')
+            ->where('status', '!=', 'completed')
+            ->whereDate('due_date', '<=', $today->addDays(7)->toDateString())
+            ->orderBy('id')
+            ->chunkById(200, function ($assignments) use (&$sent, $today) {
+                foreach ($assignments as $assignment) {
+                    $learner = $assignment->user;
+                    $module = $assignment->module;
+
+                    if (! $learner || ! $module || ! $learner->hasRole('learner') || $learner->hasRole('admin')) {
+                        continue;
+                    }
+
+                    $dueDate = CarbonImmutable::parse($assignment->due_date)->startOfDay();
+                    $dueKey = $dueDate->toDateString();
+
+                    if ($dueDate->greaterThanOrEqualTo($today)) {
+                        $daysUntilDue = (int) $today->diffInDays($dueDate);
+
+                        if (in_array($daysUntilDue, [7, 1, 0], true)) {
+                            $label = match ($daysUntilDue) {
+                                7 => 'in 7 days',
+                                1 => 'tomorrow',
+                                default => 'today',
+                            };
+
+                            $sent += (int) $this->notifications->notify(
+                                $learner,
+                                'course_due_reminder',
+                                "Your course '{$module->title}' is due {$label} ({$dueKey}).",
+                                route('modules.show', $module),
+                                $this->assignmentMeta($assignment),
+                                "assignment:{$assignment->id}:due:{$dueKey}:learner:{$daysUntilDue}",
+                            );
+                        }
+
+                        continue;
+                    }
+
+                    $daysOverdue = (int) $dueDate->diffInDays($today);
+                    if ($assignment->status !== 'overdue') {
+                        $assignment->update(['status' => 'overdue']);
+                    }
+
+                    if ($daysOverdue === 1 || ($daysOverdue > 1 && ($daysOverdue - 1) % 7 === 0)) {
+                        $week = (int) floor(($daysOverdue - 1) / 7) + 1;
+                        $sent += (int) $this->notifications->notify(
+                            $learner,
+                            'course_overdue_reminder',
+                            "Your course '{$module->title}' is overdue. Please continue your training.",
+                            route('modules.show', $module),
+                            $this->assignmentMeta($assignment),
+                            "assignment:{$assignment->id}:due:{$dueKey}:learner-overdue-week:{$week}",
+                        );
+                    }
+
+                    if ($daysOverdue >= 3 && ($daysOverdue - 3) % 7 === 0) {
+                        $week = (int) floor(($daysOverdue - 3) / 7) + 1;
+                        foreach ($this->notifications->courseInstructors($assignment) as $instructor) {
+                            $sent += (int) $this->notifications->notify(
+                                $instructor,
+                                'learner_course_overdue',
+                                "{$learner->name} has not completed '{$module->title}', which was due {$dueKey}.",
+                                route('modules.show', $module),
+                                $this->assignmentMeta($assignment),
+                                "assignment:{$assignment->id}:due:{$dueKey}:instructor-overdue-week:{$week}",
+                            );
+                        }
+                    }
+
+                    if ($daysOverdue >= 7 && ($daysOverdue - 7) % 14 === 0) {
+                        $period = (int) floor(($daysOverdue - 7) / 14) + 1;
+                        foreach ($this->notifications->learnerManagers($learner, $assignment) as $manager) {
+                            $sent += (int) $this->notifications->notify(
+                                $manager,
+                                'department_learner_course_overdue',
+                                "{$learner->name} in your reporting line has overdue training for '{$module->title}'.",
+                                route('modules.show', $module),
+                                $this->assignmentMeta($assignment),
+                                "assignment:{$assignment->id}:due:{$dueKey}:manager-overdue-period:{$period}",
+                            );
+                        }
+                    }
+
+                    if ($daysOverdue >= 14 && ($daysOverdue - 14) % 14 === 0) {
+                        $period = (int) floor(($daysOverdue - 14) / 14) + 1;
+                        foreach ($this->notifications->admins() as $admin) {
+                            $sent += (int) $this->notifications->notify(
+                                $admin,
+                                'admin_learner_course_overdue',
+                                "{$learner->name} has overdue training for '{$module->title}' (due {$dueKey}).",
+                                route('reports.index'),
+                                $this->assignmentMeta($assignment),
+                                "assignment:{$assignment->id}:due:{$dueKey}:admin-overdue-period:{$period}",
+                            );
+                        }
+                    }
+                }
+            });
+
+        return $sent;
+    }
+
+    public function sendCertificateRenewalReminders(): int
+    {
+        $sent = 0;
+        $today = CarbonImmutable::today();
+
+        Certificate::with([
+                'user.manager',
+                'user.department.head',
+                'module.creator',
+                'module.advisors',
+                'module.department.head',
+                'issuer',
+            ])
+            ->whereNotNull('valid_until')
+            ->whereDate('valid_until', '<=', $today->addDays(30)->toDateString())
+            ->orderBy('id')
+            ->chunkById(200, function ($certificates) use (&$sent, $today) {
+                foreach ($certificates as $certificate) {
+                    $learner = $certificate->user;
+                    $module = $certificate->module;
+
+                    if (! $learner || ! $module || ! $learner->hasRole('learner') || $learner->hasRole('admin')) {
+                        continue;
+                    }
+
+                    if (Certificate::where('user_id', $certificate->user_id)
+                        ->where('training_module_id', $certificate->training_module_id)
+                        ->where(function ($query) use ($certificate) {
+                            $query->where('issued_at', '>', $certificate->issued_at)
+                                ->orWhere(function ($sameDay) use ($certificate) {
+                                    $sameDay->where('issued_at', $certificate->issued_at)
+                                        ->where('id', '>', $certificate->id);
+                                });
+                        })
+                        ->exists()) {
+                        continue;
+                    }
+
+                    $expiry = CarbonImmutable::parse($certificate->valid_until)->startOfDay();
+                    $validUntil = $expiry->toDateString();
+                    $meta = $this->certificateMeta($certificate);
+
+                    if ($expiry->greaterThanOrEqualTo($today)) {
+                        $daysUntilExpiry = (int) $today->diffInDays($expiry);
+
+                        $sent += $this->autoEnrollForRenewal($certificate);
+
+                        if (in_array($daysUntilExpiry, [30, 7, 1, 0], true)) {
+                            $when = match ($daysUntilExpiry) {
+                                30 => 'in 30 days',
+                                7 => 'in 7 days',
+                                1 => 'tomorrow',
+                                default => 'today',
+                            };
+
+                            $sent += (int) $this->notifications->notify(
+                                $learner,
+                                'certificate_renewal_reminder',
+                                "Your certificate for '{$module->title}' expires {$when} ({$validUntil}).",
+                                route('certificates.index'),
+                                $meta,
+                                "certificate:{$certificate->id}:expiry:learner:{$daysUntilExpiry}",
+                            );
+                        }
+
+                        if (in_array($daysUntilExpiry, [7, 0], true)) {
+                            foreach ($this->certificateStaff($certificate) as $staff) {
+                                $sent += (int) $this->notifications->notify(
+                                    $staff,
+                                    'learner_certificate_expiring',
+                                    "{$learner->name}'s certificate for '{$module->title}' expires {$validUntil}.",
+                                    route('modules.show', $module),
+                                    $meta,
+                                    "certificate:{$certificate->id}:expiry:staff:{$daysUntilExpiry}:{$staff->id}",
+                                );
+                            }
+                        }
+
+                        continue;
+                    }
+
+                    $daysExpired = (int) $expiry->diffInDays($today);
+                    if ($daysExpired === 1 || ($daysExpired > 1 && ($daysExpired - 1) % 7 === 0)) {
+                        $week = (int) floor(($daysExpired - 1) / 7) + 1;
+                        $sent += (int) $this->notifications->notify(
+                            $learner,
+                            'certificate_expired',
+                            "Your certificate for '{$module->title}' expired on {$validUntil}.",
+                            route('certificates.index'),
+                            $meta,
+                            "certificate:{$certificate->id}:expiry:learner-expired-week:{$week}",
+                        );
+                    }
+
+                    if ($daysExpired >= 7 && ($daysExpired - 7) % 14 === 0) {
+                        $period = (int) floor(($daysExpired - 7) / 14) + 1;
+                        foreach ($this->certificateStaff($certificate) as $staff) {
+                            $sent += (int) $this->notifications->notify(
+                                $staff,
+                                'learner_certificate_expired',
+                                "{$learner->name}'s certificate for '{$module->title}' expired on {$validUntil}.",
+                                route('modules.show', $module),
+                                $meta,
+                                "certificate:{$certificate->id}:expiry:staff-expired-period:{$period}:{$staff->id}",
+                            );
+                        }
+                    }
+
+                    if ($daysExpired >= 30 && ($daysExpired - 30) % 30 === 0) {
+                        $period = (int) floor(($daysExpired - 30) / 30) + 1;
+                        foreach ($this->notifications->admins() as $admin) {
+                            $sent += (int) $this->notifications->notify(
+                                $admin,
+                                'admin_learner_certificate_expired',
+                                "{$learner->name}'s certificate for '{$module->title}' expired on {$validUntil}.",
+                                route('reports.index'),
+                                $meta,
+                                "certificate:{$certificate->id}:expiry:admin-expired-period:{$period}:{$admin->id}",
+                            );
+                        }
+                    }
+                }
+            });
+
+        return $sent;
+    }
+
+    private function certificateStaff(Certificate $certificate)
+    {
+        $assignment = AssignedModule::with('assigner')
+            ->where('user_id', $certificate->user_id)
+            ->where('training_module_id', $certificate->training_module_id)
+            ->first();
+
+        $staff = $assignment
+            ? $this->notifications->courseInstructors($assignment)
+            : collect();
+
+        if ($certificate->issuer && $certificate->issuer->hasAnyRole(['instructor', 'instructor_manager'])) {
+            $staff->push($certificate->issuer);
+        }
+
+        $staff = $staff->merge($this->notifications->learnerManagers($certificate->user, $assignment));
+
+        return $staff->filter(fn ($user) => $user->id !== $certificate->user_id)
+            ->unique('id')
+            ->values();
+    }
+
+    private function autoEnrollForRenewal(Certificate $certificate): int
+    {
+        return DB::transaction(function () use ($certificate) {
+            $certificate = Certificate::with(['user.manager', 'user.department.head', 'module.creator', 'module.advisors', 'module.department.head', 'issuer'])
+                ->lockForUpdate()
+                ->find($certificate->id);
+
+            if (! $certificate || CertificateRenewal::where('certificate_id', $certificate->id)->exists()) {
+                return 0;
+            }
+
+            $learner = $certificate->user;
+            $module = $certificate->module;
+
+            if (! $learner || ! $module || ! $learner->hasRole('learner') || $learner->hasRole('admin')) {
+                return 0;
+            }
+
+            $assignment = AssignedModule::where('user_id', $learner->id)
+                ->where('training_module_id', $module->id)
+                ->lockForUpdate()
+                ->first();
+            $snapshot = null;
+            $renewalStatus = 'enrolled';
+
+            if (! $assignment) {
+                $cycleNumber = max(2, (int) $certificate->cycle_number + 1);
+                $assignment = AssignedModule::create([
+                    'training_module_id' => $module->id,
+                    'user_id' => $learner->id,
+                    'assigned_by' => $certificate->issued_by ?? $module->created_by ?? $learner->id,
+                    'due_date' => $certificate->valid_until,
+                    'status' => 'assigned',
+                    'cycle_number' => $cycleNumber,
+                ]);
+            } elseif ($assignment->status === 'completed') {
+                $snapshot = $this->progressSnapshot($assignment);
+                $cycleNumber = max((int) $assignment->cycle_number + 1, (int) $certificate->cycle_number + 1);
+
+                $this->resetCycleProgress($assignment);
+                $assignment->update([
+                    'cycle_number' => $cycleNumber,
+                    'due_date' => $certificate->valid_until,
+                    'status' => 'assigned',
+                ]);
+            } else {
+                // An existing active enrollment already serves as the renewal course.
+                $renewalStatus = 'already_enrolled';
+                $cycleNumber = (int) $assignment->cycle_number;
+
+                if (! $assignment->due_date || $assignment->due_date->greaterThan($certificate->valid_until)) {
+                    $assignment->update(['due_date' => $certificate->valid_until]);
+                }
+            }
+
+            CertificateRenewal::create([
+                'certificate_id' => $certificate->id,
+                'assigned_module_id' => $assignment->id,
+                'cycle_number' => $cycleNumber,
+                'valid_until' => $certificate->valid_until,
+                'status' => $renewalStatus,
+                'progress_snapshot' => $snapshot,
+                'enrolled_at' => now(),
+            ]);
+
+            $message = $renewalStatus === 'enrolled'
+                ? "You have been re-enrolled in '{$module->title}' ahead of your certificate expiry on {$certificate->valid_until->format('M d, Y')}. Please complete the refresher before then."
+                : "Your certificate for '{$module->title}' is nearing expiry. Your existing course enrollment will count as your renewal training.";
+
+            $meta = $this->certificateMeta($certificate) + [
+                'assignment_id' => $assignment->id,
+                'cycle_number' => $cycleNumber,
+                'renewal_status' => $renewalStatus,
+            ];
+
+            $sent = (int) $this->notifications->notify(
+                $learner,
+                'certificate_renewal_enrollment',
+                $message,
+                route('modules.show', $module),
+                $meta,
+                "certificate:{$certificate->id}:auto-enrolled:learner",
+            );
+
+            if ($reviewer = $this->notifications->primaryCourseReviewer($assignment)) {
+                $sent += (int) $this->notifications->notify(
+                    $reviewer,
+                    'learner_certificate_renewal_enrolled',
+                    "{$learner->name} has been enrolled in '{$module->title}' for certificate renewal.",
+                    route('modules.show', $module),
+                    $meta,
+                    "certificate:{$certificate->id}:auto-enrolled:reviewer:{$reviewer->id}",
+                );
+            }
+
+            foreach ($this->notifications->learnerManagers($learner, $assignment) as $manager) {
+                $sent += (int) $this->notifications->notify(
+                    $manager,
+                    'department_learner_certificate_renewal_enrolled',
+                    "{$learner->name} has been enrolled in '{$module->title}' for certificate renewal.",
+                    route('modules.show', $module),
+                    $meta,
+                    "certificate:{$certificate->id}:auto-enrolled:manager:{$manager->id}",
+                );
+            }
+
+            return $sent;
+        });
+    }
+
+    private function progressSnapshot(AssignedModule $assignment): array
+    {
+        $lessonIds = $assignment->module->lessons()->pluck('id');
+        $quizIds = $assignment->module->quizzes()->pluck('id');
+        $summary = app(ProgressService::class)->summary($assignment->user_id, $assignment->training_module_id);
+
+        return [
+            'cycle_number' => (int) $assignment->cycle_number,
+            'status' => $assignment->status,
+            'percentage' => $summary['percentage'],
+            'completed_tasks' => $summary['completed_tasks'],
+            'total_tasks' => $summary['total_tasks'],
+            'lesson_completions' => LessonCompletion::where('user_id', $assignment->user_id)
+                ->whereIn('lesson_id', $lessonIds)
+                ->get(['lesson_id', 'status', 'reviewed_at'])
+                ->toArray(),
+            'quiz_attempts' => QuizAttempt::where('user_id', $assignment->user_id)
+                ->whereIn('quiz_id', $quizIds)
+                ->get(['quiz_id', 'score', 'status', 'attempt_number', 'submitted_at'])
+                ->toArray(),
+        ];
+    }
+
+    private function resetCycleProgress(AssignedModule $assignment): void
+    {
+        $module = $assignment->module;
+        $lessonIds = $module->lessons()->pluck('id');
+        $quizIds = $module->quizzes()->pluck('id');
+        $questionIds = $quizIds->isEmpty()
+            ? collect()
+            : \App\Models\Question::whereIn('quiz_id', $quizIds)->pluck('id');
+
+        LessonCompletion::where('user_id', $assignment->user_id)
+            ->where('training_module_id', $module->id)
+            ->delete();
+
+        QuizAttempt::where('user_id', $assignment->user_id)
+            ->whereIn('quiz_id', $quizIds)
+            ->delete();
+
+        if ($questionIds->isNotEmpty()) {
+            UserAnswer::where('user_id', $assignment->user_id)
+                ->whereIn('question_id', $questionIds)
+                ->delete();
+        }
+
+        ModuleProgress::where('user_id', $assignment->user_id)
+            ->where('training_module_id', $module->id)
+            ->delete();
+
+        ModuleCompletionApproval::where('user_id', $assignment->user_id)
+            ->where('training_module_id', $module->id)
+            ->delete();
+
+        RetakeRequest::where('user_id', $assignment->user_id)
+            ->where(function ($query) use ($module, $lessonIds, $quizIds) {
+                $query->where(function ($q) use ($module) {
+                    $q->where('requestable_type', \App\Models\TrainingModule::class)
+                        ->where('requestable_id', $module->id);
+                })->orWhere(function ($q) use ($lessonIds) {
+                    $q->where('requestable_type', \App\Models\Lesson::class)
+                        ->whereIn('requestable_id', $lessonIds);
+                })->orWhere(function ($q) use ($quizIds) {
+                    $q->where('requestable_type', \App\Models\Quiz::class)
+                        ->whereIn('requestable_id', $quizIds);
+                });
+            })
+            ->delete();
+
+        app(ProgressService::class)->recalculate($assignment->user_id, $module->id);
+    }
+
+    private function assignmentMeta(AssignedModule $assignment): array
+    {
+        return [
+            'learner_id' => $assignment->user_id,
+            'learner_name' => $assignment->user?->name,
+            'course_id' => $assignment->training_module_id,
+            'course_title' => $assignment->module?->title,
+            'due_date' => $assignment->due_date?->toDateString(),
+        ];
+    }
+
+    private function certificateMeta(Certificate $certificate): array
+    {
+        return [
+            'certificate_id' => $certificate->id,
+            'certificate_number' => $certificate->certificate_number,
+            'learner_id' => $certificate->user_id,
+            'learner_name' => $certificate->user?->name,
+            'course_id' => $certificate->training_module_id,
+            'course_title' => $certificate->module?->title,
+            'valid_until' => $certificate->valid_until?->toDateString(),
+        ];
+    }
+}
+
+
+===== \app\Support\ModuleAccess.php =====
+<?php
+
+namespace App\Support;
+
+use App\Models\TrainingModule;
+use App\Models\User;
+
+class ModuleAccess
+{
+    /** Admins can manage all courses; instructors and managers only manage their own. */
+    public static function canManage(User $user, TrainingModule $module): bool
+    {
+        if ($user->hasRole('admin')) {
+            return true;
+        }
+
+        return $user->hasAnyRole(['instructor', 'instructor_manager'])
+            && (int) $module->created_by === (int) $user->id;
+    }
+
+    public static function canAssignLearners(User $user, TrainingModule $module): bool
+    {
+        return $user->can('assign modules') && self::canManage($user, $module);
+    }
+}
+
+
+===== \app\Support\NotificationUrl.php =====
+<?php
+
+namespace App\Support;
+
+use App\Models\User;
+use Illuminate\Support\Facades\Route;
+use Illuminate\Support\Str;
+
+/**
+ * Resolves where a notification should take the reader when it is clicked.
+ *
+ * New notifications store an explicit `url`. Older rows only carry a `type`
+ * and some ids, so this class derives the best destination from those and
+ * falls back to null (rendered as plain text) when nothing sensible exists.
+ */
+class NotificationUrl
+{
+    public static function for(mixed $data, ?User $user = null): ?string
+    {
+        if (! is_array($data)) {
+            return null;
+        }
+
+        if (! empty($data['url']) && is_string($data['url'])) {
+            return self::internal($data['url']);
+        }
+
+        return self::fallback($data, $user);
+    }
+
+    /**
+     * Links are written by our own notification classes via route(), so the
+     * origin is never trusted — only the path is. Keeping the host made
+     * notifications dead whenever they were created on localhost:8000 and read
+     * on 127.0.0.1:8000 (or vice versa): the host comparison failed and the
+     * message rendered as plain, unclickable text. Stripping the origin also
+     * guarantees a stored payload can never redirect off-site.
+     */
+    protected static function internal(string $url): ?string
+    {
+        $url = trim($url);
+
+        if ($url === '' || Str::startsWith(Str::lower($url), ['javascript:', 'data:', 'vbscript:'])) {
+            return null;
+        }
+
+        $path = parse_url($url, PHP_URL_PATH);
+
+        if (! is_string($path) || $path === '') {
+            return null;
+        }
+
+        if (! Str::startsWith($path, '/')) {
+            $path = '/' . $path;
+        }
+
+        $query = parse_url($url, PHP_URL_QUERY);
+
+        return $query ? $path . '?' . $query : $path;
+    }
+
+    protected static function fallback(array $data, ?User $user): ?string
+    {
+        $type = $data['type'] ?? null;
+
+        switch ($type) {
+            case 'lesson_submitted':
+            case 'retake_request':
+                return self::route('lesson-approvals.index');
+
+            case 'lesson_approved':
+            case 'lesson_rejected':
+                if (! empty($data['lesson_id']) && ! empty($data['module_id'])) {
+                    return self::route('modules.lessons.show', [
+                        'module' => $data['module_id'],
+                        'lesson' => $data['lesson_id'],
+                    ]);
+                }
+
+                return self::module($data);
+
+            case 'module_completion_approval_request':
+                // Land the instructor straight on the evaluation screen for
+                // this learner instead of a generic queue.
+                if (! empty($data['learner_id']) && ! empty($data['module_id'])) {
+                    $direct = self::route('modules.user-evaluation', [
+                        'module' => $data['module_id'],
+                        'user' => $data['learner_id'],
+                    ]);
+
+                    if ($direct) {
+                        return $direct;
+                    }
+                }
+
+                return self::route('module-approvals.index');
+
+            case 'module_approved':
+            case 'module_rejected':
+            case 'module_completed':
+            case 'enrollment':
+                return self::module($data);
+
+            case 'certificate_issued':
+                return self::route('certificates.index');
+
+            case 'quiz_attempt':
+                return ! empty($data['quiz_id'])
+                    ? self::route('quizzes.results', ['quiz' => $data['quiz_id']])
+                    : self::route('quizzes.index');
+
+            case 'retake_response':
+                return self::route('my.progress');
+
+            default:
+                return null;
+        }
+    }
+
+    protected static function module(array $data): ?string
+    {
+        return ! empty($data['module_id'])
+            ? self::route('modules.show', ['module' => $data['module_id']])
+            : null;
+    }
+
+    protected static function route(string $name, array $parameters = []): ?string
+    {
+        if (! Route::has($name)) {
+            return null;
+        }
+
+        try {
+            return route($name, $parameters);
+        } catch (\Throwable) {
+            return null;
+        }
+    }
+}
+

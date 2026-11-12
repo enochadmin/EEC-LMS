@@ -133,9 +133,13 @@ class CertificateExportResumeTest extends TestCase
         [$learner, $module] = $this->learnerWithOpenModule();
 
         $this->actingAs($learner)
+            ->get(route('modules.show', $module))
+            ->assertOk();
+
+        $this->actingAs($learner)
             ->get('/dashboard')
             ->assertOk()
-            ->assertSee('Continue learning')
+            ->assertSee('Continue Learning')
             ->assertSee($module->title);
     }
 }

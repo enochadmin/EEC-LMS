@@ -22,7 +22,7 @@
                     ])">
                     {{ $module->status }}
                 </span>
-                @can('manage modules')
+                @if($canManageModule)
                     <a href="{{ route('modules.edit', $module) }}" class="text-indigo-600 hover:underline text-sm">
                         {{ __('Edit') }}
                     </a>
@@ -32,7 +32,7 @@
                             <button class="text-sm text-green-600 hover:underline">{{ __('Publish') }}</button>
                         </form>
                     @endif
-                @endcan
+                @endif
             </div>
         </div>
     </x-slot>
@@ -110,13 +110,40 @@
                         @if ($module->hasDocuments())
                             <x-document-list :documents="$module->documents()" :title="__('Module documents')" />
                         @endif
-                        <div>
+                        @php
+                            $overviewText = trim((string) ($module->description ?? ''));
+                            $overviewLong = $overviewText !== '' && (mb_strlen($overviewText) > 220 || substr_count($overviewText, "\n") >= 3);
+                        @endphp
+                        <div @if($overviewLong) x-data="{ expanded: false }" @endif>
                             <h3 class="text-lg font-semibold text-gray-900 mb-2">{{ __('Overview') }}</h3>
-                            <p class="text-gray-700 whitespace-pre-line">{{ $module->description ?? __('No description yet.') }}</p>
+                            @if($overviewText === '')
+                                <p class="text-gray-700">{{ __('No description yet.') }}</p>
+                            @elseif($overviewLong)
+                                <p
+                                    class="text-gray-700 whitespace-pre-line leading-relaxed"
+                                    :class="expanded ? '' : 'line-clamp-3'"
+                                >{{ $overviewText }}</p>
+                                <button
+                                    type="button"
+                                    @click="expanded = !expanded"
+                                    :aria-expanded="expanded.toString()"
+                                    class="mt-2 inline-flex items-center gap-1 text-sm font-medium text-brand-600 hover:text-brand-700 focus:outline-none focus:underline"
+                                >
+                                    <span x-text="expanded ? '{{ __('Show less') }}' : '{{ __('Read more') }}'">{{ __('Read more') }}</span>
+                                    <svg class="h-4 w-4 transition-transform duration-150" :class="expanded ? 'rotate-180' : ''" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                                        <path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7"/>
+                                    </svg>
+                                </button>
+                            @else
+                                <p class="text-gray-700 whitespace-pre-line leading-relaxed">{{ $overviewText }}</p>
+                            @endif
                         </div>
 
                         @if ($module->training_topics || $module->learning_outcomes || $module->methodology || $module->target_audience || $module->modality || $module->start_date_description || $module->difficulty_level || $module->certificate_description || $module->provider_name)
-                            <section class="rounded-2xl border border-indigo-100 bg-gradient-to-br from-indigo-50 to-white p-6">
+                            @php
+                                $hasGuideDetails = $module->training_topics || $module->learning_outcomes || $module->methodology || $module->target_audience;
+                            @endphp
+                            <section @if($hasGuideDetails) x-data="{ showGuideDetails: false }" @endif class="rounded-2xl border border-indigo-100 bg-gradient-to-br from-indigo-50 to-white p-6">
                                 <div class="flex flex-wrap items-start justify-between gap-4">
                                     <div>
                                         <p class="text-xs font-semibold uppercase tracking-wider text-indigo-600">{{ __('Course guide') }}</p>
@@ -140,38 +167,58 @@
                                     </div>
                                 @endif
 
-                                <div class="mt-5 grid gap-6 md:grid-cols-2">
-                                    @foreach ([__('Training topics') => $module->training_topics, __('Learning outcomes') => $module->learning_outcomes] as $heading => $lines)
-                                        @if ($lines)
-                                            <div>
-                                                <h4 class="font-semibold text-gray-900">{{ $heading }}</h4>
-                                                <ul class="mt-2 space-y-2 text-sm text-gray-700">
-                                                    @foreach (preg_split('/\r\n|\r|\n/', $lines) as $line)
-                                                        @if (trim($line))<li class="flex gap-2"><span class="mt-1 text-indigo-500">•</span><span>{{ ltrim(trim($line), '•- ') }}</span></li>@endif
-                                                    @endforeach
-                                                </ul>
-                                            </div>
-                                        @endif
-                                    @endforeach
-                                    @foreach ([__('Methodology') => $module->methodology, __('Target learners') => $module->target_audience] as $heading => $text)
-                                        @if ($text)
-                                            <div><h4 class="font-semibold text-gray-900">{{ $heading }}</h4><p class="mt-2 whitespace-pre-line text-sm leading-6 text-gray-700">{{ $text }}</p></div>
-                                        @endif
-                                    @endforeach
-                                </div>
+                                @if ($hasGuideDetails)
+                                    <div x-show="showGuideDetails" x-cloak class="mt-5 grid gap-6 md:grid-cols-2">
+                                        @foreach ([__('Training topics') => $module->training_topics, __('Learning outcomes') => $module->learning_outcomes] as $heading => $lines)
+                                            @if ($lines)
+                                                <div>
+                                                    <h4 class="font-semibold text-gray-900">{{ $heading }}</h4>
+                                                    <ul class="mt-2 space-y-2 text-sm text-gray-700">
+                                                        @foreach (preg_split('/\r\n|\r|\n/', $lines) as $line)
+                                                            @if (trim($line))<li class="flex gap-2"><span class="mt-1 text-indigo-500">•</span><span>{{ ltrim(trim($line), '•- ') }}</span></li>@endif
+                                                        @endforeach
+                                                    </ul>
+                                                </div>
+                                            @endif
+                                        @endforeach
+                                        @foreach ([__('Methodology') => $module->methodology, __('Target learners') => $module->target_audience] as $heading => $text)
+                                            @if ($text)
+                                                <div><h4 class="font-semibold text-gray-900">{{ $heading }}</h4><p class="mt-2 whitespace-pre-line text-sm leading-6 text-gray-700">{{ $text }}</p></div>
+                                            @endif
+                                        @endforeach
+                                    </div>
+
+                                    <div class="mt-4">
+                                        <button
+                                            type="button"
+                                            @click="showGuideDetails = !showGuideDetails"
+                                            :aria-expanded="showGuideDetails.toString()"
+                                            class="inline-flex items-center gap-1.5 text-sm font-medium text-brand-600 hover:text-brand-700 focus:outline-none focus:underline"
+                                        >
+                                            <span x-text="showGuideDetails ? '{{ __('Show less') }}' : '{{ __('Read more') }}'">{{ __('Read more') }}</span>
+                                            <svg class="h-4 w-4 transition-transform duration-150" :class="showGuideDetails ? 'rotate-180' : ''" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                                                <path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7"/>
+                                            </svg>
+                                        </button>
+                                    </div>
+                                @endif
                             </section>
                         @endif
-                    </div>
 
-                    <div class="bg-white shadow-sm sm:rounded-lg p-6">
-                        <div class="flex items-center justify-between mb-3">
-                            <h3 class="text-lg font-semibold text-gray-900">{{ __('Lessons') }}</h3>
-                            @can('manage lessons')
+                    <div class="bg-white shadow-sm sm:rounded-lg p-6 border border-gray-100">
+                        <div class="flex items-center justify-between mb-4">
+                            <div class="flex items-center gap-2.5">
+                                <h3 class="text-lg font-semibold text-gray-900">{{ __('Lessons') }}</h3>
+                                <span class="inline-flex items-center rounded-full bg-brand-50 px-2.5 py-0.5 text-xs font-semibold text-brand-700">
+                                    {{ $module->lessons->count() }}
+                                </span>
+                            </div>
+                            @if($canManageModule && auth()->user()->can('manage lessons'))
                                 <a href="{{ route('lessons.create', ['module_id' => $module->id]) }}"
-                                    class="text-indigo-600 hover:underline text-sm">
-                                    {{ __('Add Lesson') }}
+                                    class="inline-flex items-center rounded-lg border border-brand-200 bg-brand-50 px-3 py-1.5 text-xs font-semibold text-brand-700 hover:bg-brand-100 transition">
+                                    + {{ __('Add Lesson') }}
                                 </a>
-                            @endcan
+                            @endif
                         </div>
                         <div class="space-y-3">
                             @forelse ($module->lessons as $lesson)
@@ -183,49 +230,82 @@
                                             && $previous->quizzes->every(fn ($quiz) => $quiz->attempts->contains(fn ($attempt) => $attempt->user_id === auth()->id() && $attempt->status === 'passed'));
                                     });
                                 @endphp
-                                <div class="border border-gray-200 rounded-md p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-                                    <div>
-                                        <h4 class="font-medium text-gray-900">
-                                            <a @if($lessonUnlocked) href="{{ route('modules.lessons.show', [$module, $lesson]) }}" @endif
-                                                class="{{ $lessonUnlocked ? 'hover:underline' : 'text-gray-400 cursor-not-allowed' }}">
-                                                {{ $lesson->title }}
+                                <div class="group rounded-xl border {{ $lessonUnlocked ? 'border-gray-200 bg-white hover:border-brand-300 hover:shadow-sm' : 'border-gray-100 bg-gray-50/70' }} p-4 transition flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+                                    <div class="flex items-start gap-3.5 min-w-0">
+                                        <span class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-xs font-bold
+                                            @class([
+                                                'bg-emerald-100 text-emerald-700' => $completionStatus === 'approved',
+                                                'bg-amber-100 text-amber-700' => $completionStatus === 'pending',
+                                                'bg-red-100 text-red-700' => $completionStatus === 'rejected',
+                                                'bg-brand-50 text-brand-700' => ! $completionStatus && $lessonUnlocked,
+                                                'bg-gray-200 text-gray-500' => ! $completionStatus && ! $lessonUnlocked,
+                                            ])">
+                                            {{ str_pad((string) $loop->iteration, 2, '0', STR_PAD_LEFT) }}
+                                        </span>
+                                        <div class="min-w-0">
+                                            <div class="flex flex-wrap items-center gap-2">
+                                                <h4 class="font-semibold text-gray-900">
+                                                    <a @if($lessonUnlocked) href="{{ route('modules.lessons.show', [$module, $lesson]) }}" @endif
+                                                        class="{{ $lessonUnlocked ? 'hover:text-brand-700' : 'text-gray-400 cursor-not-allowed' }}">
+                                                        {{ $lesson->title }}
+                                                    </a>
+                                                </h4>
+                                                @if($lesson->quizzes->isNotEmpty())
+                                                    @php
+                                                        $lessonQuizPassed = $lesson->quizzes->every(fn ($lq) => $lq->attempts->contains(fn ($a) => $a->user_id === auth()->id() && $a->status === 'passed'));
+                                                    @endphp
+                                                    <span class="inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium {{ $lessonQuizPassed ? 'bg-emerald-50 text-emerald-700' : 'bg-indigo-50 text-indigo-700' }}">
+                                                        {{ $lessonQuizPassed ? __('Quiz passed') : trans_choice(':count quiz|:count quizzes', $lesson->quizzes->count(), ['count' => $lesson->quizzes->count()]) }}
+                                                    </span>
+                                                @endif
+                                                @if ($completionStatus)
+                                                    <span class="inline-flex px-2 py-0.5 text-xs font-semibold rounded-full
+                                                        @class([
+                                                            'bg-amber-100 text-amber-800' => $completionStatus === 'pending',
+                                                            'bg-emerald-100 text-emerald-800' => $completionStatus === 'approved',
+                                                            'bg-red-100 text-red-800' => $completionStatus === 'rejected',
+                                                        ])">
+                                                        {{ $completionStatus === 'pending' ? __('Pending review') : ($completionStatus === 'approved' ? __('Approved') : __('Sent back')) }}
+                                                    </span>
+                                                @endif
+                                            </div>
+                                            <p class="mt-1 text-xs text-gray-500">
+                                                {{ __('Estimated :minutes mins', ['minutes' => $lesson->estimated_minutes ?? __('N/A')]) }}
+                                                @if ($lesson->content)
+                                                    &bull; {{ Str::limit(strip_tags($lesson->content), 110) }}
+                                                @endif
+                                            </p>
+                                        </div>
+                                    </div>
+                                    <div class="flex items-center gap-2.5 shrink-0 text-sm">
+                                        @if($lessonUnlocked)
+                                            <a href="{{ route('modules.lessons.show', [$module, $lesson]) }}"
+                                                class="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-semibold transition
+                                                    {{ $completionStatus === 'approved'
+                                                        ? 'border border-gray-200 bg-white text-gray-700 hover:bg-gray-50'
+                                                        : 'bg-brand-600 text-white hover:bg-brand-700' }}">
+                                                {{ $completionStatus === 'approved' ? __('Review') : ($completionStatus === 'pending' ? __('View status') : __('Open lesson')) }}
                                             </a>
-                                        </h4>
-                                        <p class="text-xs text-gray-500">
-                                            {{ __('Estimated :minutes mins', ['minutes' => $lesson->estimated_minutes ?? __('N/A')]) }}
-                                            @if ($lesson->content)
-                                                &bull; {{ Str::limit(strip_tags($lesson->content), 90) }}
-                                            @endif
-                                        </p>
-                                        @if ($completionStatus)
-                                            <span class="inline-flex mt-1 px-2 py-0.5 text-xs font-semibold rounded-full
-                                                @class([
-                                                    'bg-yellow-100 text-yellow-800' => $completionStatus === 'pending',
-                                                    'bg-green-100 text-green-800' => $completionStatus === 'approved',
-                                                    'bg-red-100 text-red-800' => $completionStatus === 'rejected',
-                                                ])">
-                                                {{ $completionStatus === 'pending' ? __('Pending review') : ($completionStatus === 'approved' ? __('Approved') : __('Sent back')) }}
+                                        @else
+                                            <span class="inline-flex items-center gap-1 whitespace-nowrap rounded-lg bg-gray-100 px-3 py-1.5 text-xs font-medium text-gray-400">
+                                                <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                                                    <path stroke-linecap="round" stroke-linejoin="round" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"/>
+                                                </svg>
+                                                {{ __('Locked') }}
                                             </span>
                                         @endif
-                                    </div>
-                                    <div class="flex items-center gap-3 text-sm">
-                                        @if($lessonUnlocked)
-                                            <a href="{{ route('modules.lessons.show', [$module, $lesson]) }}" class="text-indigo-600 hover:underline">{{ $completionStatus === 'approved' ? __('Review') : ($completionStatus === 'pending' ? __('View status') : __('Open lesson')) }}</a>
-                                        @else
-                                            <span class="text-gray-400">{{ __('Locked') }}</span>
-                                        @endif
-                                        @can('manage lessons')
+                                        @if($canManageModule && auth()->user()->can('manage lessons'))
                                             <a href="{{ route('lessons.edit', $lesson) }}"
-                                                class="text-gray-600 hover:underline">
+                                                class="text-xs font-medium text-gray-600 hover:text-gray-900 hover:underline whitespace-nowrap">
                                                 {{ __('Edit') }}
                                             </a>
                                             <form action="{{ route('lessons.destroy', $lesson) }}" method="POST"
                                                 onsubmit="return confirm('{{ __('Delete this lesson?') }}');">
                                                 @csrf
                                                 @method('DELETE')
-                                                <button class="text-red-600 hover:underline">{{ __('Delete') }}</button>
+                                                <button class="text-xs font-medium text-red-600 hover:underline whitespace-nowrap">{{ __('Delete') }}</button>
                                             </form>
-                                        @endcan
+                                        @endif
                                     </div>
                                 </div>
                             @empty
@@ -234,38 +314,70 @@
                         </div>
                     </div>
 
-                    <div class="bg-white shadow-sm sm:rounded-lg p-6">
-                        <div class="flex items-center justify-between mb-3">
-                            <h3 class="text-lg font-semibold text-gray-900">{{ __('Quizzes') }}</h3>
+                    @php
+                        $moduleQuizzes = $module->quizzes->whereNull('lesson_id');
+                    @endphp
+                    <div class="bg-white shadow-sm sm:rounded-lg p-6 border border-gray-100">
+                        <div class="flex items-center justify-between mb-4">
+                            <div class="flex items-center gap-2.5">
+                                <h3 class="text-lg font-semibold text-gray-900">{{ __('Quizzes') }}</h3>
+                                <span class="inline-flex items-center rounded-full bg-brand-50 px-2.5 py-0.5 text-xs font-semibold text-brand-700">
+                                    {{ $moduleQuizzes->count() }}
+                                </span>
+                            </div>
                             @can('manage quizzes')
                                 <a href="{{ route('quizzes.create', ['module_id' => $module->id]) }}"
-                                    class="text-indigo-600 hover:underline text-sm">
-                                    {{ __('Create Quiz') }}
+                                    class="inline-flex items-center rounded-lg border border-brand-200 bg-brand-50 px-3 py-1.5 text-xs font-semibold text-brand-700 hover:bg-brand-100 transition">
+                                    + {{ __('Create Quiz') }}
                                 </a>
                             @endcan
                         </div>
                         <div class="space-y-3">
-                            @forelse ($module->quizzes as $quiz)
+                            @forelse ($moduleQuizzes as $quiz)
                                 @php
                                     $finalQuizUnlocked = $module->course_type !== 'sequential' || $quiz->lesson_id || $module->lessons->every(fn ($lesson) => ($lessonCompletions[$lesson->id]->status ?? null) === 'approved' && $lesson->quizzes->every(fn ($lessonQuiz) => $lessonQuiz->attempts->contains(fn ($attempt) => $attempt->user_id === auth()->id() && $attempt->status === 'passed')));
+                                    $quizPassed = $quiz->attempts->contains(fn ($attempt) => $attempt->user_id === auth()->id() && $attempt->status === 'passed');
                                 @endphp
-                                <div class="border border-gray-200 rounded-md p-4 flex items-center justify-between">
-                                    <div>
-                                        <h4 class="font-medium text-gray-900">{{ $quiz->title }}</h4>
-                                        <p class="text-xs text-gray-500">
-                                            {{ __('Passing Score: :score%', ['score' => $quiz->passing_score]) }}
-                                            @if($quiz->lesson) &bull; {{ $quiz->lesson->title }} @endif
-                                        </p>
+                                <div class="rounded-xl border {{ $finalQuizUnlocked ? 'border-gray-200 bg-white hover:border-brand-300 hover:shadow-sm' : 'border-gray-100 bg-gray-50/70' }} p-4 transition flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+                                    <div class="flex items-start gap-3.5 min-w-0">
+                                        <span class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg {{ $quizPassed ? 'bg-emerald-100 text-emerald-700' : 'bg-indigo-50 text-indigo-600' }}">
+                                            <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                                                <path stroke-linecap="round" stroke-linejoin="round" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"/>
+                                            </svg>
+                                        </span>
+                                        <div class="min-w-0">
+                                            <div class="flex flex-wrap items-center gap-2">
+                                                <h4 class="font-semibold text-gray-900">{{ $quiz->title }}</h4>
+                                                @if ($quizPassed)
+                                                    <span class="inline-flex rounded-full bg-emerald-100 px-2 py-0.5 text-xs font-semibold text-emerald-800">{{ __('Passed') }}</span>
+                                                @endif
+                                            </div>
+                                            <p class="mt-1 text-xs text-gray-500">
+                                                {{ __('Passing Score: :score%', ['score' => $quiz->passing_score]) }}
+                                                @if($quiz->lesson) &bull; {{ $quiz->lesson->title }} @endif
+                                            </p>
+                                        </div>
                                     </div>
-                                    <div class="flex items-center gap-3 text-sm">
+                                    <div class="flex items-center gap-2.5 shrink-0 text-sm">
                                         @if($finalQuizUnlocked)
-                                            <a href="{{ route('quizzes.take', $quiz) }}" class="text-indigo-600 hover:underline">{{ __('Take Quiz') }}</a>
+                                            <a href="{{ route('quizzes.take', $quiz) }}"
+                                                class="inline-flex items-center whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-semibold transition
+                                                    {{ $quizPassed
+                                                        ? 'border border-gray-200 bg-white text-gray-700 hover:bg-gray-50'
+                                                        : 'bg-brand-600 text-white hover:bg-brand-700' }}">
+                                                {{ $quizPassed ? __('Retake / View') : __('Take Quiz') }}
+                                            </a>
                                         @else
-                                            <span class="text-gray-400">{{ __('Locked') }}</span>
+                                            <span class="inline-flex items-center gap-1 whitespace-nowrap rounded-lg bg-gray-100 px-3 py-1.5 text-xs font-medium text-gray-400">
+                                                <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                                                    <path stroke-linecap="round" stroke-linejoin="round" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"/>
+                                                </svg>
+                                                {{ __('Locked') }}
+                                            </span>
                                         @endif
                                         @can('manage quizzes')
                                             <a href="{{ route('quizzes.edit', $quiz) }}"
-                                                class="text-gray-600 hover:underline">
+                                                class="text-xs font-medium text-gray-600 hover:text-gray-900 hover:underline whitespace-nowrap">
                                                 {{ __('Edit') }}
                                             </a>
                                         @endcan
@@ -279,11 +391,11 @@
                 </div>
 
                 <div class="space-y-6">
-                    @if(auth()->user()->can('assign modules') || ($isEnrolled && ($module->assignment_submission_required || $module->peer_feedback_required)))
+                    @if($canAssignModule || ($isEnrolled && ($module->assignment_submission_required || $module->peer_feedback_required)))
                         <div class="rounded-lg bg-white p-5 shadow-sm">
                             <h3 class="font-semibold text-gray-900">{{ __('Assignments and peer feedback') }}</h3>
                             <p class="mt-1 text-sm text-gray-500">{{ __('Submit coursework, review classmates, and discuss assignments.') }}</p>
-                            <a href="{{ route('coursework.index', $module) }}" class="mt-3 inline-block text-sm font-medium text-indigo-600 hover:underline">{{ auth()->user()->can('assign modules') ? __('Manage course assignments') : __('View assignments') }} &rarr;</a>
+                            <a href="{{ route('coursework.index', $module) }}" class="mt-3 inline-block text-sm font-medium text-indigo-600 hover:underline">{{ $canAssignModule ? __('Manage course assignments') : __('View assignments') }} &rarr;</a>
                         </div>
                     @endif
                     @role('learner')
@@ -381,12 +493,31 @@
                                         {{ __(':done of :total tasks done', ['done' => $progress['completed_tasks'] ?? 0, 'total' => $progress['total_tasks'] ?? 0]) }}
                                     </p>
 
-                                    @if ($nextLesson)
-                                        <a href="{{ route('modules.lessons.show', [$module, $nextLesson]) }}"
-                                            class="w-full inline-flex justify-center px-4 py-2 bg-indigo-600 text-white text-sm font-medium rounded-md hover:bg-indigo-500">
-                                            {{ ($lessonCompletions[$nextLesson->id] ?? null) ? __('Continue learning') : __('Start learning') }}
-                                        </a>
-                                    @endif
+                                    <div class="flex flex-wrap items-center gap-2.5">
+                                        @if ($nextLesson && ! ($hasStartedLearning ?? false))
+                                            <a href="{{ route('modules.lessons.show', [$module, $nextLesson]) }}"
+                                                class="inline-flex items-center gap-1.5 px-4 py-2 bg-brand-600 text-white text-sm font-semibold rounded-lg shadow-sm hover:bg-brand-700 transition-colors whitespace-nowrap">
+                                                <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                                                    <path stroke-linecap="round" stroke-linejoin="round" d="M14.752 11.168l-3.197-2.132A1 1 0 0010 9.87v4.263a1 1 0 001.555.832l3.197-2.132a1 1 0 000-1.664z" />
+                                                    <path stroke-linecap="round" stroke-linejoin="round" d="M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+                                                </svg>
+                                                {{ __('Start Learning') }}
+                                            </a>
+                                        @endif
+
+                                        @if(!($approval && in_array($approval->status, ['pending', 'approved'])))
+                                            <form action="{{ route('modules.complete', $module) }}" method="POST" class="inline-flex">
+                                                @csrf
+                                                <button type="submit"
+                                                    class="inline-flex items-center gap-1.5 px-4 py-2 bg-emerald-600 text-white text-sm font-semibold rounded-lg shadow-sm hover:bg-emerald-700 transition-colors whitespace-nowrap">
+                                                    <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                                                        <path stroke-linecap="round" stroke-linejoin="round" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
+                                                    </svg>
+                                                    {{ __('Complete Module') }}
+                                                </button>
+                                            </form>
+                                        @endif
+                                    </div>
 
                                     <p class="text-sm font-medium text-green-800">✓ {{ __('You are enrolled in this module') }}</p>
 
@@ -398,26 +529,17 @@
                                         <p class="text-xs text-green-700 bg-green-50 border border-green-200 rounded-md px-3 py-2">
                                             {{ __('This module has been approved and completed.') }}
                                         </p>
-                                    @else
-                                        @if($approval && $approval->status === 'rejected' && $approval->notes)
-                                            <p class="text-xs text-red-700 bg-red-50 border border-red-200 rounded-md px-3 py-2">
-                                                {{ __('Your last completion request was sent back: :reason', ['reason' => $approval->notes]) }}
-                                            </p>
-                                        @endif
-                                        <form action="{{ route('modules.complete', $module) }}" method="POST" class="pt-3 border-t border-gray-200">
-                                            @csrf
-                                            <button type="submit"
-                                                class="w-full inline-flex justify-center px-4 py-2 bg-emerald-600 text-white text-sm font-medium rounded-md hover:bg-emerald-500">
-                                                {{ __('Complete Module (Request Approval)') }}
-                                            </button>
-                                        </form>
+                                    @elseif($approval && $approval->status === 'rejected' && $approval->notes)
+                                        <p class="text-xs text-red-700 bg-red-50 border border-red-200 rounded-md px-3 py-2">
+                                            {{ __('Your last completion request was sent back: :reason', ['reason' => $approval->notes]) }}
+                                        </p>
                                     @endif
                                 </div>
                             @endif
                         @endif
                     @endrole
 
-                    @can('assign modules')
+                    @if($canAssignModule)
                         <div class="flex items-center justify-between gap-4 rounded-xl border border-gray-200 bg-white px-4 py-3 shadow-sm sm:px-5">
                             <div class="min-w-0">
                                 <h3 class="text-sm font-semibold text-gray-900">{{ __('Module assignments') }}</h3>
@@ -428,9 +550,9 @@
                                 <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 12h14m-6-6 6 6-6 6"/></svg>
                             </a>
                         </div>
-                    @endcan
+                    @endif
 
-                    @can('assign modules')
+                    @if($canAssignModule)
                     <div class="bg-white shadow-sm sm:rounded-lg p-6">
                         <h3 class="text-lg font-semibold text-gray-900 mb-4">{{ __('Assignments') }}</h3>
                         <div class="space-y-4 text-sm">
@@ -449,7 +571,7 @@
                             @endforelse
                         </div>
                     </div>
-                    @endcan
+                    @endif
                 </div>
             </div>
         </div>
