@@ -110,6 +110,7 @@ class CertificateController extends Controller
         $existing = Certificate::where('user_id', $user->id)
             ->where('training_module_id', $module->id)
             ->where('cycle_number', $cycleNumber)
+            ->whereNull('revoked_at')
             ->first();
 
         if ($existing) {
@@ -132,6 +133,7 @@ class CertificateController extends Controller
             $certificate->user_id === $request->user()->id || $request->user()->can('issue certificates'),
             403
         );
+        abort_if($certificate->isRevoked(), 410, 'This certificate has been revoked.');
 
         if (! Storage::disk('public')->exists($certificate->file_path)) {
             app(CertificateService::class)->generatePdf($certificate);
@@ -151,6 +153,7 @@ class CertificateController extends Controller
             $certificate->user_id === $request->user()->id || $request->user()->can('issue certificates'),
             403
         );
+        abort_if($certificate->isRevoked(), 410, 'This certificate has been revoked.');
 
         if (! Storage::disk('public')->exists($certificate->file_path)) {
             app(CertificateService::class)->generatePdf($certificate);
@@ -163,7 +166,8 @@ class CertificateController extends Controller
     }
 
     /**
-     * Revoke a certificate: remove the PDF and the record.
+     * Revoke a certificate: record revocation metadata and remove the PDF
+     * while preserving the audit record for public verification.
      */
     public function destroy(Request $request, Certificate $certificate)
     {
@@ -171,12 +175,25 @@ class CertificateController extends Controller
             abort(403);
         }
 
+        if ($certificate->isRevoked()) {
+            return redirect()->back()->with('status', 'Certificate is already revoked.');
+        }
+
+        $data = $request->validate([
+            'reason' => ['nullable', 'string', 'max:500'],
+        ]);
+
         if ($certificate->file_path && Storage::disk('public')->exists($certificate->file_path)) {
             Storage::disk('public')->delete($certificate->file_path);
         }
 
+        $certificate->update([
+            'revoked_at' => now(),
+            'revoked_by' => $request->user()->id,
+            'revocation_reason' => $data['reason'] ?? null,
+        ]);
+
         app(\App\Services\NotificationService::class)->certificateRevoked($certificate);
-        $certificate->delete();
 
         return redirect()->back()->with('status', 'Certificate revoked successfully.');
     }

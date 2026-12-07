@@ -24,9 +24,13 @@ class CertificateVerificationController extends Controller
         $status = 'not_found';
 
         if ($certificate) {
-            $status = ($certificate->valid_until && $certificate->valid_until->isPast())
-                ? 'expired'
-                : 'valid';
+            if ($certificate->isRevoked()) {
+                $status = 'revoked';
+            } elseif ($certificate->valid_until && $certificate->valid_until->isPast()) {
+                $status = 'expired';
+            } else {
+                $status = 'valid';
+            }
         }
 
         return response()

@@ -18,13 +18,27 @@ class Certificate extends Model
         'issued_at',
         'valid_until',
         'cycle_number',
+        'revoked_at',
+        'revoked_by',
+        'revocation_reason',
     ];
 
     protected $casts = [
         'issued_at' => 'date',
         'valid_until' => 'date',
         'cycle_number' => 'integer',
+        'revoked_at' => 'datetime',
     ];
+
+    public function isRevoked(): bool
+    {
+        return $this->revoked_at !== null;
+    }
+
+    public function revoker()
+    {
+        return $this->belongsTo(User::class, 'revoked_by');
+    }
 
     public function module()
     {

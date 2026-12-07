@@ -41,8 +41,9 @@ class AssignmentWorkController extends Controller
         $data['created_by'] = $request->user()->id;
         $data['training_module_id'] = $module->id;
         $data['allowed_extensions'] = ['pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx'];
-        $data['peer_review_enabled'] = $request->boolean('peer_review_enabled') && $module->assignment_submission_required && $module->peer_feedback_required;
-        $data['peer_reviews_required'] = $data['peer_review_enabled'] ? (int) ($data['peer_reviews_required'] ?? 1) : 0;
+        $peerReviewMandatory = $module->assignment_submission_required && $module->peer_feedback_required;
+        $data['peer_review_enabled'] = $peerReviewMandatory;
+        $data['peer_reviews_required'] = $peerReviewMandatory ? max(1, (int) ($data['peer_reviews_required'] ?? 1)) : 0;
         unset($data['attachment']);
         if ($request->hasFile('attachment')) {
             $file = $request->file('attachment');
@@ -148,13 +149,31 @@ class AssignmentWorkController extends Controller
     public function grade(Request $request, AssignmentSubmission $submission)
     {
         abort_unless(ModuleAccess::canAssignLearners($request->user(), $submission->assignment->module), 403);
+        $hasPendingPeerReviews = $submission->assignment->peer_review_enabled
+            && $submission->peerReviews()->whereNotIn('status', ['approved', 'rejected'])->exists();
+
         abort_if(
-            $submission->assignment->peer_review_enabled
-                && $submission->peerReviews()->whereNotIn('status', ['approved', 'rejected'])->exists(),
+            $hasPendingPeerReviews && ! $request->boolean('override_peer_review'),
             422,
-            'Complete and moderate all required peer feedback before grading this submission.'
+            'Complete and moderate all required peer feedback before grading this submission, or use the override option for stalled reviews.'
         );
-        $data = $request->validate(['result' => ['required', Rule::in(['pass', 'fail'])], 'instructor_feedback' => ['nullable', 'string', 'max:5000']]);
+
+        $data = $request->validate([
+            'result' => ['required', Rule::in(['pass', 'fail'])],
+            'instructor_feedback' => ['nullable', 'string', 'max:5000'],
+        ]);
+
+        if ($hasPendingPeerReviews && $request->boolean('override_peer_review')) {
+            $submission->peerReviews()
+                ->whereNotIn('status', ['approved', 'rejected'])
+                ->update([
+                    'status' => 'rejected',
+                    'reviewed_by_instructor' => $request->user()->id,
+                    'instructor_note' => 'Waived by instructor to resolve stalled peer review.',
+                    'instructor_reviewed_at' => now(),
+                ]);
+        }
+
         $submission->update($data + ['status' => $data['result'] === 'pass' ? 'passed' : 'failed', 'reviewed_by' => $request->user()->id, 'reviewed_at' => now()]);
         app(NotificationService::class)->assignmentGraded($submission);
         return back()->with('status', 'Instructor result saved.');

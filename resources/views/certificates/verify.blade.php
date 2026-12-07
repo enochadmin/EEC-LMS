@@ -12,6 +12,18 @@
                     <h1 class="mt-4 text-xl font-semibold text-gray-900">Certificate verified</h1>
                     <p class="text-sm text-gray-500 mt-1">This certificate is genuine and currently valid.</p>
                 </div>
+            @elseif($status === 'revoked')
+                <div class="px-8 pt-8 pb-6 text-center border-b border-gray-100">
+                    <div class="mx-auto w-14 h-14 rounded-full bg-red-100 flex items-center justify-center">
+                        <svg class="w-8 h-8 text-red-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M18.364 5.636l-12.728 12.728M6 6l12 12"/>
+                        </svg>
+                    </div>
+                    <h1 class="mt-4 text-xl font-semibold text-gray-900">Certificate revoked</h1>
+                    <p class="text-sm text-gray-500 mt-1">
+                        This certificate was revoked on {{ $certificate->revoked_at?->format('F d, Y') ?? '—' }} and is no longer valid.
+                    </p>
+                </div>
             @elseif($status === 'expired')
                 <div class="px-8 pt-8 pb-6 text-center border-b border-gray-100">
                     <div class="mx-auto w-14 h-14 rounded-full bg-amber-100 flex items-center justify-center">
@@ -21,6 +33,18 @@
                     </div>
                     <h1 class="mt-4 text-xl font-semibold text-gray-900">Certificate found — expired</h1>
                     <p class="text-sm text-gray-500 mt-1">The certificate is genuine, but its validity period has ended.</p>
+                </div>
+            @elseif($status === 'revoked')
+                <div class="px-8 pt-8 pb-6 text-center border-b border-gray-100">
+                    <div class="mx-auto w-14 h-14 rounded-full bg-red-100 flex items-center justify-center">
+                        <svg class="w-8 h-8 text-red-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M18.364 5.636l-12.728 12.728M6 6l12 12"/>
+                        </svg>
+                    </div>
+                    <h1 class="mt-4 text-xl font-semibold text-gray-900">Certificate revoked</h1>
+                    <p class="text-sm text-gray-500 mt-1">
+                        This certificate was revoked on {{ $certificate->revoked_at?->format('F d, Y') ?? '—' }} and is no longer valid.
+                    </p>
                 </div>
             @else
                 <div class="px-8 pt-8 pb-6 text-center border-b border-gray-100">
@@ -61,6 +85,18 @@
                             {{ $certificate->valid_until ? $certificate->valid_until->format('F d, Y') : 'No expiry' }}
                         </dd>
                     </div>
+                    @if($certificate->revoked_at)
+                        <div class="px-8 py-4 flex justify-between gap-6">
+                            <dt class="text-sm text-gray-500">Revoked on</dt>
+                            <dd class="text-sm font-medium text-red-700 text-right">{{ $certificate->revoked_at->format('F d, Y') }}</dd>
+                        </div>
+                        @if($certificate->revocation_reason)
+                            <div class="px-8 py-4 flex justify-between gap-6">
+                                <dt class="text-sm text-gray-500">Revocation reason</dt>
+                                <dd class="text-sm text-gray-700 text-right">{{ $certificate->revocation_reason }}</dd>
+                            </div>
+                        @endif
+                    @endif
                     @if($certificate->issuer)
                         <div class="px-8 py-4 flex justify-between gap-6">
                             <dt class="text-sm text-gray-500">Issued by</dt>

@@ -15,32 +15,85 @@
 @endphp
 
 <x-guest-layout variant="split" :title="__('Sign in') . ' — ' . config('app.name', 'EEC LMS')">
-    <div class="relative min-h-screen flex flex-col justify-between overflow-hidden bg-gradient-to-br from-brand-950 via-brand-900 to-brand-700 px-4 py-8 sm:px-6 lg:px-8">
+    <style>
+        @keyframes eec-login-float-a {
+            0%, 100% { transform: translateY(0px); }
+            50% { transform: translateY(-14px); }
+        }
+        @keyframes eec-login-float-b {
+            0%, 100% { transform: translateY(0px); }
+            50% { transform: translateY(14px); }
+        }
+        @keyframes eec-login-ring-cw {
+            0% { transform: translate(-50%, -50%) rotateX(74deg) rotateZ(0deg); }
+            100% { transform: translate(-50%, -50%) rotateX(74deg) rotateZ(360deg); }
+        }
+        @keyframes eec-login-ring-ccw {
+            0% { transform: translate(-50%, -50%) rotateX(68deg) rotateY(-16deg) rotateZ(360deg); }
+            100% { transform: translate(-50%, -50%) rotateX(68deg) rotateY(-16deg) rotateZ(0deg); }
+        }
+        .eec-login-float-a { animation: eec-login-float-a 7s ease-in-out infinite; }
+        .eec-login-float-b { animation: eec-login-float-b 8.5s ease-in-out infinite; }
+        .eec-login-ring-1 {
+            position: absolute;
+            left: 50%;
+            top: 50%;
+            width: 740px;
+            height: 740px;
+            border-radius: 9999px;
+            border: 1.5px dashed rgba(13, 151, 161, 0.22);
+            animation: eec-login-ring-cw 26s linear infinite;
+            pointer-events: none;
+        }
+        .eec-login-ring-2 {
+            position: absolute;
+            left: 50%;
+            top: 50%;
+            width: 580px;
+            height: 580px;
+            border-radius: 9999px;
+            border: 1.5px solid rgba(40, 174, 184, 0.20);
+            animation: eec-login-ring-ccw 20s linear infinite;
+            pointer-events: none;
+        }
+    </style>
 
-        {{-- Ambient EEC teal & cyan background glows --}}
-        <div class="pointer-events-none absolute -top-32 -left-24 h-96 w-96 rounded-full bg-brand-400/20 blur-3xl"></div>
-        <div class="pointer-events-none absolute top-1/3 -right-28 h-[26rem] w-[26rem] rounded-full bg-brand-400/15 blur-3xl"></div>
-        <div class="pointer-events-none absolute -bottom-32 left-1/3 h-96 w-96 rounded-full bg-brand-500/20 blur-3xl"></div>
+    <div class="relative min-h-screen flex flex-col justify-between overflow-hidden bg-gradient-to-br from-brand-25 via-brand-50 to-brand-100/90 px-4 py-8 sm:px-6 lg:px-8" style="perspective: 1200px;">
 
-        {{-- Subtle geometric motif echoing the EEC stepped-E circuit logo --}}
-        <svg class="pointer-events-none absolute inset-0 h-full w-full opacity-[0.06]" viewBox="0 0 1200 800" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+        {{-- Ambient EEC teal & cyan radial aura (matches Welcome page) --}}
+        <div class="pointer-events-none absolute inset-0" style="background: radial-gradient(circle at 50% 48%, rgba(40, 174, 184, 0.16) 0%, rgba(237, 248, 249, 0) 64%);"></div>
+        <div class="pointer-events-none absolute -top-28 -left-24 h-96 w-96 rounded-full bg-brand-300/25 blur-3xl"></div>
+        <div class="pointer-events-none absolute -bottom-28 -right-24 h-96 w-96 rounded-full bg-brand-400/20 blur-3xl"></div>
+
+        {{-- Architectural blueprint grid + gently floating EEC stepped-E silhouettes --}}
+        <svg class="pointer-events-none absolute inset-0 h-full w-full" viewBox="0 0 1200 800" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
             <defs>
-                <pattern id="eec-login-grid" width="64" height="64" patternUnits="userSpaceOnUse">
-                    <path d="M64 0H0V64" stroke="white" stroke-width="1"/>
+                <pattern id="eec-login-grid" width="48" height="48" patternUnits="userSpaceOnUse">
+                    <path d="M48 0H0V48" stroke="#0d97a1" stroke-width="0.75" opacity="0.14"/>
                 </pattern>
             </defs>
             <rect width="1200" height="800" fill="url(#eec-login-grid)"/>
-            <g stroke="#75c4ca" stroke-width="20" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M90 190H200V260H120V340H220V410H120V490H200V560H90"/>
-                <path d="M10 260H90M10 410H90M10 560H90"/>
-                <path d="M980 230H1090V300H1010V380H1110V450H1010V530H1090V600H980"/>
-                <path d="M900 300H980M900 450H980M900 600H980"/>
+            <g class="eec-login-float-a" stroke="#0d97a1" stroke-width="18" stroke-linecap="round" stroke-linejoin="round" opacity="0.08">
+                <path d="M95 190H205V260H125V340H225V410H125V490H205V560H95"/>
+                <path d="M15 260H95M15 410H95M15 560H95"/>
+            </g>
+            <g class="eec-login-float-b" stroke="#28aeb8" stroke-width="18" stroke-linecap="round" stroke-linejoin="round" opacity="0.09">
+                <path d="M995 230H1105V300H1025V380H1125V450H1025V530H1105V600H995"/>
+                <path d="M915 300H995M915 450H995M915 600H995"/>
             </g>
         </svg>
 
+        {{-- Subtle 3D Orbital Rings behind the login card --}}
+        <div class="eec-login-ring-1">
+            <span class="absolute -top-1.5 left-1/2 -ml-1.5 h-3 w-3 rounded-full bg-brand-400 shadow-[0_0_12px_rgba(40,174,184,0.8)]"></span>
+        </div>
+        <div class="eec-login-ring-2">
+            <span class="absolute -top-1 left-1/2 -ml-1 h-2.5 w-2.5 rounded-full bg-brand-800 shadow-[0_0_10px_rgba(8,85,92,0.5)]"></span>
+        </div>
+
         {{-- Top Bar: Back to home --}}
         <header class="relative z-10 mx-auto w-full max-w-md flex items-center justify-between">
-            <a href="{{ route('home') }}" class="inline-flex items-center gap-1.5 text-xs font-medium text-brand-100/90 transition hover:text-white">
+            <a href="{{ route('home') }}" class="inline-flex items-center gap-1.5 text-xs font-semibold text-brand-800 transition hover:text-brand-600">
                 <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
                     <path stroke-linecap="round" stroke-linejoin="round" d="M10 19l-7-7m0 0l7-7m-7 7h18"/>
                 </svg>
@@ -50,20 +103,30 @@
 
         {{-- Centered Login Card --}}
         <main class="relative z-10 my-auto py-8 flex items-center justify-center">
-            <div class="w-full max-w-md rounded-2xl border border-white/20 bg-white/95 backdrop-blur-md p-7 sm:p-9 shadow-2xl">
-                {{-- EEC & Learning Logos + Heading --}}
+            <div class="relative w-full max-w-md overflow-hidden rounded-2xl border border-brand-200/70 bg-white/95 backdrop-blur-md p-7 sm:p-9 shadow-[0_24px_60px_-15px_rgba(8,85,92,0.16)]">
+                <div class="absolute inset-x-0 top-0 h-1 bg-gradient-to-r from-brand-400 via-brand-500 to-brand-700"></div>
+
+                {{-- Official EEC Logo (stretched to fit card) + Heading --}}
                 <div class="flex flex-col items-center text-center">
-                    <div class="flex items-center justify-center gap-3">
+                    <div class="flex w-full max-w-[260px] items-center justify-center rounded-2xl border border-brand-100 bg-white px-5 py-2.5 shadow-theme-xs">
                         @if($eecLogoUrl)
-                            <div class="flex h-14 items-center rounded-2xl border border-brand-100 bg-white px-3.5 shadow-theme-xs">
-                                <img src="{{ $eecLogoUrl }}" alt="EEC" class="h-9 w-auto object-contain" />
-                            </div>
+                            <img src="{{ $eecLogoUrl }}" alt="EEC — Ethiopian Engineering Corporation" class="h-12 sm:h-14 w-full object-contain" />
+                        @else
+                            <svg class="h-12 w-full" viewBox="0 0 320 90" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="EEC">
+                                <g fill="#00a8c6">
+                                    <rect x="34" y="10" width="38" height="11" rx="2.5"/>
+                                    <rect x="8" y="22" width="38" height="11" rx="2.5"/>
+                                    <rect x="34" y="34" width="38" height="11" rx="2.5"/>
+                                    <rect x="8" y="46" width="38" height="11" rx="2.5"/>
+                                    <rect x="34" y="58" width="38" height="11" rx="2.5"/>
+                                    <rect x="8" y="70" width="38" height="11" rx="2.5"/>
+                                    <rect x="34" y="10" width="12" height="71" rx="2"/>
+                                </g>
+                                <text x="90" y="71" fill="#084c57" font-family="'Instrument Sans', 'Figtree', system-ui, sans-serif" font-weight="800" font-size="72" letter-spacing="-2">EEC</text>
+                            </svg>
                         @endif
-                        <div class="flex h-14 w-14 items-center justify-center rounded-2xl bg-gradient-to-br from-brand-700 to-brand-500 text-white shadow-theme-md ring-4 ring-brand-100">
-                            <x-application-logo class="h-8 w-8" />
-                        </div>
                     </div>
-                    <h1 class="mt-4 text-2xl font-bold tracking-tight text-brand-950">
+                    <h1 class="mt-5 text-2xl font-bold tracking-tight text-brand-950">
                         {{ __('Sign in to EEC Learning') }}
                     </h1>
                     <p class="mt-1 text-sm text-gray-500">
@@ -217,10 +280,10 @@
         </main>
 
         {{-- Bottom Footer --}}
-        <footer class="relative z-10 mx-auto w-full max-w-md flex items-center justify-between border-t border-white/15 pt-4 text-xs text-brand-100/85">
+        <footer class="relative z-10 mx-auto w-full max-w-md flex items-center justify-between border-t border-brand-200/70 pt-4 text-xs text-brand-800/80">
             <span>&copy; {{ date('Y') }} {{ __('EEC Learning Management System') }}</span>
-            <span class="inline-flex items-center gap-1.5">
-                <svg class="h-3.5 w-3.5 text-brand-300" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+            <span class="inline-flex items-center gap-1.5 font-medium text-brand-700">
+                <svg class="h-3.5 w-3.5 text-brand-500" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
                     <path stroke-linecap="round" stroke-linejoin="round" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"/>
                 </svg>
                 {{ __('Encrypted Session') }}

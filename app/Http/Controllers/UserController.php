@@ -6,6 +6,7 @@ use App\Models\User;
 use App\Models\UserHasRole;
 use App\Models\Department;
 use App\Services\PrerequisiteService;
+use App\Services\UserSpreadsheetService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Password;
@@ -42,166 +43,167 @@ class UserController extends Controller
     }
 
     /**
-     * Download a template file for bulk user import.
-     *
-     * The file lives in public/templates so it can be updated
-     * without changing application code. It is a CSV that opens
-     * directly in Excel.
+     * Download an Excel (.xlsx) template for bulk user import with dropdowns
+     * for roles and optional departments, plus a password column.
      */
     public function downloadTemplate(?string $extension = null)
     {
-        // Normalize requested extension if present
-        $extension = $extension ? strtolower(ltrim($extension, '.')) : null;
+        $extension = $extension ? strtolower(ltrim($extension, '.')) : 'xlsx';
 
-        // Prefer explicit extension if provided
-        if ($extension === 'xls' || $extension === 'xlsx') {
-            $xlsPath = public_path('templates/users_template.' . $extension);
-            if (file_exists($xlsPath)) {
-                return response()->download($xlsPath, 'users_template.' . $extension);
-            }
-        }
-
-        $path = public_path('templates/users_template.csv');
-
-        // Fallback to the .xls version if needed
-        if (! file_exists($path)) {
-            $xlsPath = public_path('templates/users_template.xls');
-            if (file_exists($xlsPath)) {
-                return response()->download($xlsPath, 'users_template.xls');
-            }
-        } else {
-            return response()->download($path, 'users_template.csv', [
+        if ($extension === 'csv') {
+            $headers = [
                 'Content-Type' => 'text/csv',
-            ]);
+                'Content-Disposition' => 'attachment; filename="users_template.csv"',
+            ];
+
+            $callback = function () {
+                $handle = fopen('php://output', 'w');
+                fputs($handle, "\xEF\xBB\xBF");
+                fputcsv($handle, UserSpreadsheetService::COLUMNS);
+                fputcsv($handle, ['EMP001', 'John', 'Doe', 'john.doe@example.com', 'ChangeMe123!', 'learner', 'IT']);
+                fputcsv($handle, ['EMP002', 'Jane', 'Smith', 'jane.smith@example.com', 'ChangeMe123!', 'instructor', '']);
+                fclose($handle);
+            };
+
+            return response()->stream($callback, 200, $headers);
         }
 
-        // As a last resort, keep the old streamed CSV so the feature still works
-        $headers = [
-            'Content-Type' => 'text/csv',
-            'Content-Disposition' => 'attachment; filename="users_template.csv"',
-        ];
+        $roles = Role::orderBy('name')->pluck('name')->all();
+        $departments = Department::orderBy('name')->pluck('name')->all();
 
-        $callback = function () {
-            $handle = fopen('php://output', 'w');
-            // Add BOM for Excel compatibility
-            fputs($handle, "\xEF\xBB\xBF");
-            fputcsv($handle, ['employee_id', 'first_name', 'last_name', 'email', 'role', 'department']);
-            fputcsv($handle, ['EMP001', 'John', 'Doe', 'john.doe@example.com', 'learner', 'IT']);
-            fputcsv($handle, ['EMP002', 'Jane', 'Smith', 'jane.smith@example.com', 'instructor', 'HR']);
-            fclose($handle);
-        };
+        $xlsxPath = app(UserSpreadsheetService::class)->buildTemplateXlsx($roles, $departments);
 
-        return response()->stream($callback, 200, $headers);
+        return response()
+            ->download(
+                $xlsxPath,
+                'users_template.xlsx',
+                ['Content-Type' => 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet']
+            )
+            ->deleteFileAfterSend(true);
     }
 
     /**
-     * Import users from uploaded CSV/XLS file.
+     * Import users from uploaded Excel (.xlsx) or CSV file.
      */
     public function import(Request $request)
     {
         $request->validate([
-            'file' => ['required', 'file', 'mimes:csv,txt,xls,xlsx']
+            'file' => ['required', 'file', 'mimes:csv,txt,xls,xlsx'],
         ]);
 
         $file = $request->file('file');
         $path = $file->getRealPath();
+        $extension = $file->getClientOriginalExtension() ?: $file->extension() ?: 'csv';
 
-        // Try to open as CSV - many Excel clients will save .xls as CSV compatible
-        if (($handle = fopen($path, 'r')) === false) {
-            return redirect()->back()->with('error', 'Unable to read uploaded file.');
+        try {
+            $parsed = app(UserSpreadsheetService::class)->parseUploadedFile($path, $extension);
+        } catch (\Throwable $e) {
+            return redirect()->back()->with('error', $e->getMessage());
         }
 
-        $header = fgetcsv($handle);
-        if (!$header) {
-            fclose($handle);
-            return redirect()->back()->with('error', 'Uploaded file appears empty or malformed.');
-        }
-
-        // normalize headers
-        $cols = array_map(function ($c) { return trim(strtolower($c)); }, $header);
-
-        $required = ['employee_id','first_name','last_name','email','role','department'];
+        $cols = $parsed['headers'];
+        $required = ['employee_id', 'first_name', 'last_name', 'email', 'role'];
         foreach ($required as $col) {
-            if (!in_array($col, $cols)) {
-                fclose($handle);
+            if (! in_array($col, $cols, true)) {
                 return redirect()->back()->with('error', "Missing required column: {$col}. Please use the template.");
             }
         }
 
-        $created = 0; $updated = 0; $rows = 0; $errors = [];
+        $rolesByName = Role::all()->keyBy(fn ($r) => strtolower($r->name));
+        $created = 0;
+        $updated = 0;
+        $rows = 0;
+        $errors = [];
 
-        while (($row = fgetcsv($handle)) !== false) {
+        foreach ($parsed['rows'] as $rawRow) {
+            // Skip completely blank spreadsheet rows
+            if (implode('', array_map('trim', array_map('strval', $rawRow))) === '') {
+                continue;
+            }
+
             $rows++;
-            $data = array_combine($cols, $row);
-            if (!$data) { continue; }
+            $padded = array_pad($rawRow, count($cols), '');
+            $data = array_combine($cols, array_slice($padded, 0, count($cols)));
+            if (! $data) {
+                continue;
+            }
 
-            $email = trim($data['email'] ?? '');
-            if (empty($email) || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+            $email = trim((string) ($data['email'] ?? ''));
+            if ($email === '' || ! filter_var($email, FILTER_VALIDATE_EMAIL)) {
                 $errors[] = "Row {$rows}: invalid email.";
                 continue;
             }
 
-            $employeeId = trim($data['employee_id'] ?? null);
-            $first = trim($data['first_name'] ?? '');
-            $last = trim($data['last_name'] ?? '');
-            $roleName = trim(strtolower($data['role'] ?? 'learner'));
-            $deptName = trim($data['department'] ?? null);
+            $roleName = trim(strtolower((string) ($data['role'] ?? 'learner')));
+            if ($roleName === '') {
+                $roleName = 'learner';
+            }
 
-            // find or create department
+            $role = $rolesByName->get($roleName);
+            if (! $role) {
+                $errors[] = "Row {$rows}: unknown role '{$roleName}'.";
+                continue;
+            }
+
+            $rawPassword = trim((string) ($data['password'] ?? ''));
+            if ($rawPassword !== '' && strlen($rawPassword) < 8) {
+                $errors[] = "Row {$rows}: password must be at least 8 characters.";
+                continue;
+            }
+
+            $employeeId = trim((string) ($data['employee_id'] ?? ''));
+            $first = trim((string) ($data['first_name'] ?? ''));
+            $last = trim((string) ($data['last_name'] ?? ''));
+            $deptName = trim((string) ($data['department'] ?? ''));
+
+            // Department is optional; create on demand only when provided
             $departmentId = null;
-            if (!empty($deptName)) {
+            if ($deptName !== '') {
                 $department = Department::firstOrCreate(['name' => $deptName]);
                 $departmentId = $department->id;
             }
 
-            // find existing by email
             $user = User::where('email', $email)->first();
-            if (!$user) {
+            if (! $user) {
                 $user = User::create([
-                    'employee_id' => $employeeId,
+                    'employee_id' => $employeeId !== '' ? $employeeId : null,
                     'first_name' => $first,
                     'last_name' => $last,
                     'name' => trim($first . ' ' . $last),
                     'email' => $email,
-                    'password' => null,
+                    'password' => $rawPassword !== '' ? Hash::make($rawPassword) : null,
                     'department_id' => $departmentId,
                 ]);
                 $created++;
 
-                // send password reset link so user can set password (best-effort)
-                try {
-                    Password::sendResetLink(['email' => $email]);
-                } catch (\Throwable $e) {
-                    // ignore; mail may not be configured
+                if ($rawPassword === '') {
+                    try {
+                        Password::sendResetLink(['email' => $email]);
+                    } catch (\Throwable $e) {
+                        // Ignore when mail transport is not configured
+                    }
                 }
             } else {
-                $user->update([
-                    'employee_id' => $employeeId,
+                $updateData = [
+                    'employee_id' => $employeeId !== '' ? $employeeId : $user->employee_id,
                     'first_name' => $first,
                     'last_name' => $last,
                     'name' => trim($first . ' ' . $last),
                     'department_id' => $departmentId,
-                ]);
+                ];
+                if ($rawPassword !== '') {
+                    $updateData['password'] = Hash::make($rawPassword);
+                }
+                $user->update($updateData);
                 $updated++;
             }
 
-            // assign role if exists
-            try {
-                $user->syncRoles([$roleName]);
-                // maintain user_has_role table
-                $role = \Spatie\Permission\Models\Role::where('name', $roleName)->first();
-                if ($role) {
-                    \App\Models\UserHasRole::updateOrCreate(
-                        ['user_id' => $user->id],
-                        ['role_id' => $role->id]
-                    );
-                }
-            } catch (\Throwable $e) {
-                // skip role assignment errors
-            }
+            $user->syncRoles([$role->name]);
+            UserHasRole::updateOrCreate(
+                ['user_id' => $user->id],
+                ['role_id' => $role->id]
+            );
         }
-
-        fclose($handle);
 
         $msg = "Import finished. Created: {$created}, Updated: {$updated}, Rows processed: {$rows}.";
         if (count($errors)) {

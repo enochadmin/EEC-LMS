@@ -79,23 +79,29 @@
                                         </td>
                                         <td class="px-4 py-2">
                                             <div class="flex items-center justify-end gap-2">
-                                                <a href="{{ route('certificates.view', $certificate) }}" target="_blank" rel="noopener"
-                                                    class="text-gray-900 hover:underline text-sm font-medium">
-                                                    {{ __('View') }}
-                                                </a>
-                                                <a href="{{ route('certificates.download', $certificate) }}"
-                                                    class="text-indigo-600 hover:underline text-sm">
-                                                    {{ __('Download') }}
-                                                </a>
-                                                <form action="{{ route('admin.certificates.destroy', $certificate) }}" 
-                                                      method="POST" class="inline"
-                                                      onsubmit="return confirm('{{ __('Are you sure you want to revoke this certificate? This action cannot be undone.') }}');">
-                                                    @csrf
-                                                    @method('DELETE')
-                                                    <button class="text-red-600 hover:underline text-sm">
-                                                        {{ __('Revoke') }}
-                                                    </button>
-                                                </form>
+                                                @if($certificate->isRevoked())
+                                                    <span class="inline-flex items-center rounded-full bg-red-50 px-2.5 py-0.5 text-xs font-medium text-red-700 ring-1 ring-inset ring-red-600/20">
+                                                        {{ __('Revoked') }} · {{ $certificate->revoked_at->format('M d, Y') }}
+                                                    </span>
+                                                @else
+                                                    <a href="{{ route('certificates.view', $certificate) }}" target="_blank" rel="noopener"
+                                                        class="text-gray-900 hover:underline text-sm font-medium">
+                                                        {{ __('View') }}
+                                                    </a>
+                                                    <a href="{{ route('certificates.download', $certificate) }}"
+                                                        class="text-indigo-600 hover:underline text-sm">
+                                                        {{ __('Download') }}
+                                                    </a>
+                                                    <form action="{{ route('admin.certificates.destroy', $certificate) }}" 
+                                                          method="POST" class="inline"
+                                                          onsubmit="return confirm('{{ __('Are you sure you want to revoke this certificate? This action cannot be undone.') }}');">
+                                                        @csrf
+                                                        @method('DELETE')
+                                                        <button class="text-red-600 hover:underline text-sm">
+                                                            {{ __('Revoke') }}
+                                                        </button>
+                                                    </form>
+                                                @endif
                                             </div>
                                         </td>
                                     </tr>
