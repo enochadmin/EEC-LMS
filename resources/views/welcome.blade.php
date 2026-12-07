@@ -45,21 +45,263 @@
             </div>
         </div>
 
-        <!-- Right: Geometric Art (EEC Light Blue) -->
-        <div class="hidden lg:flex lg:w-1/2 xl:w-3/5 h-screen items-center justify-center relative overflow-hidden bg-gradient-to-br from-brand-50 to-brand-100/70">
-            <div class="absolute inset-0 flex items-center justify-center">
-                <svg class="w-full max-w-3xl h-auto" viewBox="0 0 450 450" xmlns="http://www.w3.org/2000/svg">
-                    <g style="mix-blend-mode: hard-light">
-                        <path d="M464.198 304.708L435.375 254.789L377.307 355.366L406.13 405.285L464.198 304.708Z" stroke="#28aeb8" stroke-width="1.5"/>
-                        <path d="M353.209 254.787C366.68 242.548 376.618 232.22 383.023 223.805L324.955 324.382C318.55 332.797 308.612 343.124 295.141 355.364L353.209 254.787Z" stroke="#28aeb8" stroke-width="1.5"/>
-                        <path d="M435.37 254.787L353.212 254.784L295.144 355.361L377.302 355.364L435.37 254.787Z" stroke="#28aeb8" stroke-width="1.5"/>
-                        <path d="M183.921 154.947L248.521 154.95L190.453 255.527L125.853 255.524L183.921 154.947Z" stroke="#28aeb8" stroke-width="1.5"/>
-                        <path d="M246.544 254.79L246.875 254.79C253.722 247.905 264.046 238.82 277.849 227.537C291.21 216.253 301.259 207.264 307.995 200.57C314.62 193.685 319.147 186.418 321.577 178.768C324.006 171.117 322.846 163.18 318.097 154.956C312.796 145.775 305.342 138.412 295.735 132.865C286.238 127.127 276.189 124.258 265.588 124.257C255.208 124.257 248.416 127.03 245.214 132.576C241.902 137.931 243.006 145.39 248.528 154.953L183.928 154.951C174.652 138.885 170.676 124.541 172 111.918C173.546 99.2946 179.84 89.5408 190.882 82.6559C202.035 75.5798 216.887 72.0421 235.439 72.0428C254.874 72.0435 274.144 75.5825 293.248 82.6598C312.242 89.5457 329.579 99.3005 345.261 111.924C360.942 124.548 373.421 138.892 382.697 154.958C391.311 169.877 395.121 182.978 394.128 194.262C393.355 205.546 389.656 215.396 383.031 223.811C376.627 232.226 366.688 242.554 353.217 254.794L435.375 254.797L464.198 304.716L275.367 304.709L246.544 254.79Z" fill="#28aeb8" opacity="0.15"/>
-                        <path d="M67.41 125.402L44.5515 125.401L15.5625 75.1953L101.364 75.1985L233.886 304.712L170.942 304.71L67.41 125.402Z" fill="#28aeb8" opacity="0.2"/>
-                        <!-- Add more paths if you want fuller design -->
-                    </g>
-                </svg>
+        <!-- Right: 3D Animated Official EEC Logo -->
+        <div id="eec-hero-stage" class="hidden lg:flex lg:w-1/2 xl:w-3/5 h-screen items-center justify-center relative overflow-hidden bg-gradient-to-br from-brand-50 via-brand-50 to-brand-100/80" style="perspective: 1200px;">
+            <style>
+                @keyframes eec-idle-orbit {
+                    0%, 100% {
+                        transform: rotateY(-12deg) rotateX(8deg) translateY(0px);
+                    }
+                    50% {
+                        transform: rotateY(10deg) rotateX(-6deg) translateY(-12px);
+                    }
+                }
+                @keyframes eec-shadow-breathe {
+                    0%, 100% {
+                        transform: translateX(-50%) scaleX(1) scaleY(1);
+                        opacity: 0.34;
+                    }
+                    50% {
+                        transform: translateX(-50%) scaleX(0.92) scaleY(0.9);
+                        opacity: 0.22;
+                    }
+                }
+                @keyframes eec-ring-spin {
+                    0% { transform: translate(-50%, -50%) rotateX(74deg) rotateZ(0deg); }
+                    100% { transform: translate(-50%, -50%) rotateX(74deg) rotateZ(360deg); }
+                }
+                @keyframes eec-ring-spin-reverse {
+                    0% { transform: translate(-50%, -50%) rotateX(68deg) rotateY(-18deg) rotateZ(360deg); }
+                    100% { transform: translate(-50%, -50%) rotateX(68deg) rotateY(-18deg) rotateZ(0deg); }
+                }
+                @keyframes eec-bar-pulse {
+                    0%, 100% { transform: translateZ(0px); }
+                    50% { transform: translateZ(14px); }
+                }
+                @keyframes eec-sheen {
+                    0%, 15% { transform: translateX(-140%) skewX(-22deg); opacity: 0; }
+                    35% { opacity: 0.55; }
+                    55%, 100% { transform: translateX(240%) skewX(-22deg); opacity: 0; }
+                }
+
+                .eec-3d-scene {
+                    position: relative;
+                    width: 460px;
+                    height: 300px;
+                    transform-style: preserve-3d;
+                    transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+                }
+                .eec-3d-idle {
+                    width: 100%;
+                    height: 100%;
+                    position: relative;
+                    transform-style: preserve-3d;
+                    animation: eec-idle-orbit 7.5s ease-in-out infinite;
+                }
+                .eec-extrude-layer {
+                    position: absolute;
+                    inset: 0;
+                    display: flex;
+                    align-items: center;
+                    justify-content: center;
+                    backface-visibility: visible;
+                    pointer-events: none;
+                }
+                .eec-front-face {
+                    transform: translateZ(18px);
+                    filter: drop-shadow(0 12px 24px rgba(5, 45, 49, 0.18));
+                }
+                .eec-bar-wave-1 { animation: eec-bar-pulse 4.2s ease-in-out 0.0s infinite; transform-style: preserve-3d; }
+                .eec-bar-wave-2 { animation: eec-bar-pulse 4.2s ease-in-out 0.35s infinite; transform-style: preserve-3d; }
+                .eec-bar-wave-3 { animation: eec-bar-pulse 4.2s ease-in-out 0.7s infinite; transform-style: preserve-3d; }
+                .eec-bar-wave-4 { animation: eec-bar-pulse 4.2s ease-in-out 1.05s infinite; transform-style: preserve-3d; }
+                .eec-bar-wave-5 { animation: eec-bar-pulse 4.2s ease-in-out 1.4s infinite; transform-style: preserve-3d; }
+                .eec-bar-wave-6 { animation: eec-bar-pulse 4.2s ease-in-out 1.75s infinite; transform-style: preserve-3d; }
+
+                .eec-orbit-ring-1 {
+                    position: absolute;
+                    left: 50%;
+                    top: 50%;
+                    width: 520px;
+                    height: 520px;
+                    border-radius: 9999px;
+                    border: 1.5px dashed rgba(13, 151, 161, 0.28);
+                    transform-style: preserve-3d;
+                    animation: eec-ring-spin 22s linear infinite;
+                    pointer-events: none;
+                }
+                .eec-orbit-ring-2 {
+                    position: absolute;
+                    left: 50%;
+                    top: 50%;
+                    width: 430px;
+                    height: 430px;
+                    border-radius: 9999px;
+                    border: 1.5px solid rgba(40, 174, 184, 0.24);
+                    transform-style: preserve-3d;
+                    animation: eec-ring-spin-reverse 16s linear infinite;
+                    pointer-events: none;
+                }
+                .eec-orbit-node {
+                    position: absolute;
+                    top: -5px;
+                    left: 50%;
+                    width: 10px;
+                    height: 10px;
+                    margin-left: -5px;
+                    border-radius: 9999px;
+                    background: #28aeb8;
+                    box-shadow: 0 0 14px rgba(40, 174, 184, 0.85);
+                }
+                .eec-floor-shadow {
+                    position: absolute;
+                    left: 50%;
+                    bottom: 14%;
+                    width: 340px;
+                    height: 44px;
+                    border-radius: 9999px;
+                    background: radial-gradient(ellipse at center, rgba(5, 45, 49, 0.35) 0%, rgba(8, 85, 92, 0.12) 55%, rgba(8, 85, 92, 0) 75%);
+                    filter: blur(8px);
+                    animation: eec-shadow-breathe 7.5s ease-in-out infinite;
+                    pointer-events: none;
+                }
+                .eec-sheen-bar {
+                    position: absolute;
+                    top: 0;
+                    left: 0;
+                    width: 38%;
+                    height: 100%;
+                    background: linear-gradient(90deg, rgba(255,255,255,0) 0%, rgba(255,255,255,0.45) 50%, rgba(255,255,255,0) 100%);
+                    animation: eec-sheen 6.5s ease-in-out infinite;
+                    pointer-events: none;
+                }
+            </style>
+
+            <!-- Soft Ambient Glow & Architectural Grid Backdrop -->
+            <div class="absolute inset-0 pointer-events-none" style="background: radial-gradient(circle at 50% 48%, rgba(40, 174, 184, 0.16) 0%, rgba(237, 248, 249, 0) 62%);"></div>
+            <svg class="absolute inset-0 w-full h-full opacity-[0.18] pointer-events-none" xmlns="http://www.w3.org/2000/svg">
+                <defs>
+                    <pattern id="eec-blueprint-grid" width="48" height="48" patternUnits="userSpaceOnUse">
+                        <path d="M 48 0 L 0 0 0 48" fill="none" stroke="#0d97a1" stroke-width="0.75"/>
+                    </pattern>
+                </defs>
+                <rect width="100%" height="100%" fill="url(#eec-blueprint-grid)"/>
+            </svg>
+
+            <!-- 3D Orbiting Knowledge Rings -->
+            <div class="eec-orbit-ring-1">
+                <span class="eec-orbit-node"></span>
             </div>
+            <div class="eec-orbit-ring-2">
+                <span class="eec-orbit-node" style="background:#084c57; width:8px; height:8px; top:-4px;"></span>
+            </div>
+
+            <!-- Ground Cast Shadow -->
+            <div class="eec-floor-shadow"></div>
+
+            <!-- 3D Extruded Official EEC Logo Stage -->
+            <div id="eec-3d-rig" class="eec-3d-scene">
+                <div class="eec-3d-idle">
+                    @php
+                        // 7 true 3D Z-depth extrusion slices behind the front face
+                        $extrudeLayers = [
+                            ['z' => -14, 'emblem' => '#04353d', 'text' => '#032329'],
+                            ['z' => -10, 'emblem' => '#054852', 'text' => '#042c33'],
+                            ['z' => -6,  'emblem' => '#065c68', 'text' => '#05343c'],
+                            ['z' => -2,  'emblem' => '#07707e', 'text' => '#063d46'],
+                            ['z' => 2,   'emblem' => '#098494', 'text' => '#07434d'],
+                            ['z' => 6,   'emblem' => '#0a94a6', 'text' => '#074752'],
+                            ['z' => 10,  'emblem' => '#0ba0b5', 'text' => '#084b56'],
+                            ['z' => 14,  'emblem' => '#12acc2', 'text' => '#084c57'],
+                        ];
+                    @endphp
+
+                    {{-- Solid 3D Extrusion Depth Layers --}}
+                    @foreach ($extrudeLayers as $layer)
+                        <div class="eec-extrude-layer" style="transform: translateZ({{ $layer['z'] }}px);">
+                            <svg class="w-full h-auto" viewBox="0 0 460 180" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                                {{-- Official EEC 6-Tier Staggered Emblem --}}
+                                <g fill="{{ $layer['emblem'] }}">
+                                    <rect x="64" y="24" width="66" height="20" rx="4.5"/>
+                                    <rect x="20" y="46" width="66" height="20" rx="4.5"/>
+                                    <rect x="64" y="68" width="66" height="20" rx="4.5"/>
+                                    <rect x="20" y="90" width="66" height="20" rx="4.5"/>
+                                    <rect x="64" y="112" width="66" height="20" rx="4.5"/>
+                                    <rect x="20" y="134" width="66" height="20" rx="4.5"/>
+                                    {{-- Central interlocking spine --}}
+                                    <rect x="64" y="24" width="22" height="130" rx="4"/>
+                                </g>
+                                {{-- Official EEC Wordmark --}}
+                                <text x="158" y="136" fill="{{ $layer['text'] }}" font-family="'Instrument Sans', 'Figtree', system-ui, sans-serif" font-weight="800" font-size="132" letter-spacing="-4">EEC</text>
+                            </svg>
+                        </div>
+                    @endforeach
+
+                    {{-- Front Lit Face with Animated Floating Emblem Bars & Specular Sheen --}}
+                    <div class="eec-extrude-layer eec-front-face overflow-hidden rounded-2xl">
+                        <svg class="w-full h-auto" viewBox="0 0 460 180" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="EEC — Ethiopian Engineering Corporation 3D Logo">
+                            <defs>
+                                <linearGradient id="eec-cyan-front" x1="20" y1="24" x2="130" y2="154" gradientUnits="userSpaceOnUse">
+                                    <stop offset="0%" stop-color="#22c1d6"/>
+                                    <stop offset="55%" stop-color="#00a8c6"/>
+                                    <stop offset="100%" stop-color="#088a9e"/>
+                                </linearGradient>
+                                <linearGradient id="eec-word-front" x1="160" y1="30" x2="430" y2="145" gradientUnits="userSpaceOnUse">
+                                    <stop offset="0%" stop-color="#0b6270"/>
+                                    <stop offset="55%" stop-color="#084c57"/>
+                                    <stop offset="100%" stop-color="#053841"/>
+                                </linearGradient>
+                            </defs>
+
+                            {{-- Central interlocking spine --}}
+                            <rect x="64" y="24" width="22" height="130" rx="4" fill="url(#eec-cyan-front)"/>
+
+                            {{-- 6 Staggered Cantilever Bars with subtle Z-wave --}}
+                            <g class="eec-bar-wave-1">
+                                <rect x="64" y="24" width="66" height="20" rx="4.5" fill="url(#eec-cyan-front)" stroke="#6fe3f2" stroke-width="0.75" stroke-opacity="0.7"/>
+                            </g>
+                            <g class="eec-bar-wave-2">
+                                <rect x="20" y="46" width="66" height="20" rx="4.5" fill="url(#eec-cyan-front)" stroke="#6fe3f2" stroke-width="0.75" stroke-opacity="0.7"/>
+                            </g>
+                            <g class="eec-bar-wave-3">
+                                <rect x="64" y="68" width="66" height="20" rx="4.5" fill="url(#eec-cyan-front)" stroke="#6fe3f2" stroke-width="0.75" stroke-opacity="0.7"/>
+                            </g>
+                            <g class="eec-bar-wave-4">
+                                <rect x="20" y="90" width="66" height="20" rx="4.5" fill="url(#eec-cyan-front)" stroke="#6fe3f2" stroke-width="0.75" stroke-opacity="0.7"/>
+                            </g>
+                            <g class="eec-bar-wave-5">
+                                <rect x="64" y="112" width="66" height="20" rx="4.5" fill="url(#eec-cyan-front)" stroke="#6fe3f2" stroke-width="0.75" stroke-opacity="0.7"/>
+                            </g>
+                            <g class="eec-bar-wave-6">
+                                <rect x="20" y="134" width="66" height="20" rx="4.5" fill="url(#eec-cyan-front)" stroke="#6fe3f2" stroke-width="0.75" stroke-opacity="0.7"/>
+                            </g>
+
+                            {{-- Official EEC Wordmark --}}
+                            <text x="158" y="136" fill="url(#eec-word-front)" font-family="'Instrument Sans', 'Figtree', system-ui, sans-serif" font-weight="800" font-size="132" letter-spacing="-4">EEC</text>
+                        </svg>
+                        <div class="eec-sheen-bar"></div>
+                    </div>
+                </div>
+            </div>
+
+            <script>
+                (() => {
+                    const stage = document.getElementById('eec-hero-stage');
+                    const rig = document.getElementById('eec-3d-rig');
+                    if (!stage || !rig) return;
+
+                    stage.addEventListener('mousemove', (e) => {
+                        const rect = stage.getBoundingClientRect();
+                        const x = (e.clientX - rect.left) / rect.width - 0.5;
+                        const y = (e.clientY - rect.top) / rect.height - 0.5;
+                        rig.style.transform = `rotateY(${(x * 26).toFixed(2)}deg) rotateX(${(-y * 20).toFixed(2)}deg) scale(1.03)`;
+                    });
+
+                    stage.addEventListener('mouseleave', () => {
+                        rig.style.transform = 'rotateY(0deg) rotateX(0deg) scale(1)';
+                    });
+                })();
+            </script>
         </div>
     </div>
 
